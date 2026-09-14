@@ -1,124 +1,127 @@
 {
-    "golden_image_path": "golden.png",
-    "roi": [
-        142,
-        0,
-        1096,
-        720
+  "golden_image_path": "golden.png",
+  "roi": [
+    0,
+    47,
+    1280,
+    673
+  ],
+  "expected_center": [
+    637.5,
+    365.5
+  ],
+  "expected_angle": 0.0,
+  "registration_roi": [
+    133,
+    270,
+    957,
+    452
+  ],
+  "baseplate_roi": [
+    0,
+    47,
+    1280,
+    673
+  ],
+  "inner_border_lines_used": [
+    "left",
+    "right"
+  ],
+  "inner_border_lines": {
+    "left": [
+      0.5172005295753479,
+      0.8558642268180847,
+      256.55835723876953,
+      422.950927734375
     ],
-    "expected_center": [
-        545.7795007872489,
-        383.4110255475241
+    "right": [
+      0.4811543822288513,
+      -0.8766358494758606,
+      962.533203125,
+      460.13255310058594
     ],
-    "expected_angle": 0.9595331673273583,
-    "registration_roi": [
-        133,
-        270,
-        957,
-        452
+    "bottom": [
+      0.9999895095825195,
+      0.004580513574182987,
+      597.9765625,
+      678.3217163085938
+    ]
+  },
+  "expected_center_in_baseplate_roi": [
+    107.61544799804688,
+    114.53720092773438
+  ],
+  "baseplate_center_source": "auto",
+  "canny_low": 58,
+  "canny_high": 150,
+  "blur_ksize": 7,
+  "clahe_clip": 0.4,
+  "dilate_iter": 1,
+  "close_iter": 2,
+  "contrast_min": 5.0,
+  "prefer_solid_edge": true,
+  "hysteresis_enabled": true,
+  "baseplate_width_mm": 20.4,
+  "baseplate_height_mm": 26.5,
+  "baseplate_dimensions_mm": {
+    "width": 20.4,
+    "height": 26.5
+  },
+  "notch_blur_ksize": 21,
+  "notch_close_ksize": 23,
+  "notch_open_ksize": 7,
+  "notch_threshold_bias": 1.0,
+  "notch_bottom_band_frac": 0.35,
+  "notch_side_band_frac": 0.5,
+  "notch_frame_roi_extra_pad": 6,
+  "baseplate_roi_extra_pad": 6,
+  "prefer_dark_region": true,
+  "expected_notch_frame": {
+    "coord_model": "bottom_mid_local_frame_abs",
+    "capture_source": "vg_vista_live_capture",
+    "dx": -14.69786033007099,
+    "dy": 113.29694023544997,
+    "frame_dx": -14.69786033007099,
+    "frame_dy": 113.29694023544997,
+    "sidewall_dx": -14.69786033007099,
+    "sidewall_dy": 113.29694023544997,
+    "relative_angle": -1.3676917286229635,
+    "notch_angle": 1.3676917286229635,
+    "baseplate_center_abs": [
+      637.5,
+      412.5
     ],
-    "baseplate_roi": [
-        142,
-        0,
-        1096,
-        720
-    ],
-    "inner_border_lines_used": [
-        "left",
-        "right"
-    ],
-    "inner_border_lines": {
-        "left": [
-            0.5172005295753479,
-            0.8558642268180847,
-            256.55835723876953,
-            422.950927734375
-        ],
-        "right": [
-            0.4811543822288513,
-            -0.8766358494758606,
-            962.533203125,
-            460.13255310058594
-        ],
-        "bottom": [
-            0.9999895095825195,
-            0.004580513574182987,
-            597.9765625,
-            678.3217163085938
-        ]
-    },
-    "expected_center_in_baseplate_roi": [
-        107.61544799804688,
-        114.53720092773438
-    ],
-    "baseplate_center_source": "auto",
-    "canny_low": 58,
-    "canny_high": 150,
-    "blur_ksize": 7,
-    "clahe_clip": 0.4,
-    "dilate_iter": 1,
-    "close_iter": 2,
-    "contrast_min": 5.0,
-    "prefer_solid_edge": true,
-    "hysteresis_enabled": true,
-    "baseplate_width_mm": 20.4,
-    "baseplate_height_mm": 26.5,
-    "baseplate_dimensions_mm": {
-        "width": 20.4,
-        "height": 26.5
-    },
-    "notch_blur_ksize": 21,
-    "notch_close_ksize": 23,
-    "notch_open_ksize": 7,
-    "notch_threshold_bias": 1.0,
-    "notch_bottom_band_frac": 0.35,
-    "notch_side_band_frac": 0.5,
-    "notch_frame_roi_extra_pad": 6,
-    "baseplate_roi_extra_pad": 6,
-    "prefer_dark_region": true,
-    "expected_notch_frame": {
-        "coord_model": "bottom_mid_local_frame_abs",
-        "capture_source": "absolute_baseplate_center_in_live_notch_frame",
-        "dx": -3.3606390694773425,
-        "dy": 141.64922593902324,
-        "frame_dx": -3.3606390694773425,
-        "frame_dy": 141.64922593902324,
-        "sidewall_dx": -3.3606390694773425,
-        "sidewall_dy": 141.64922593902324,
-        "relative_angle": 0.08006019869698167,
-        "notch_angle": 0.8794729686303766,
-        "baseplate_center_abs": [
-            687.7795007872489,
-            383.4110255475241
-        ],
-        "live_roi_at_capture": [
-            142,
-            0,
-            1096,
-            720
-        ]
-    },
-    "px_per_mm": 3.4246182302347252,
-    "mm_per_px": 0.29200335125572796,
-    "baseplate_px_per_mm": 3.4246182302347252,
-    "baseplate_scale": {
-        "px_per_mm": 3.4246182302347252,
-        "mm_per_px": 0.29200335125572796,
-        "baseplate_width_mm": 20.4,
-        "baseplate_height_mm": 26.5,
-        "baseplate_dimensions_mm": {
-            "width": 20.4,
-            "height": 26.5
-        }
-    },
-    "tolerance_mm": {
-        "x": 2.0,
-        "y": 2.0,
-        "angle": 2.0
-    },
-    "tolerance_px": {
-        "x": 6.8492364604694504,
-        "y": 6.8492364604694504,
-        "angle": 2.0
-    }
+    "live_roi_at_capture": [
+      0,
+      47,
+      1280,
+      673
+    ]
+  },
+  "px_per_mm": 4.226692563817981,
+  "mm_per_px": 0.2365916103197006,
+  "baseplate_px_per_mm": 4.226692563817981,
+  "baseplate_scale": {
+    "px_per_mm": 4.226692563817981,
+    "mm_per_px": 0.2365916103197006
+  },
+  "recipe_name": "C920PRO_207_BSTEST",
+  "setup_required": false,
+  "setup_state": "READY",
+  "production_ready": true,
+  "golden_capture": {
+    "captured_at_utc": "2026-09-14T11:18:13+00:00",
+    "source": "shared_camera"
+  },
+  "finalized_at_utc": "2026-09-14T11:18:26+00:00",
+  "tolerance_mm": {
+    "x": 2.0,
+    "y": 2.0,
+    "angle": 2.0
+  },
+  "tolerance_px": {
+    "x": 8.453385127635961,
+    "y": 8.453385127635961,
+    "angle": 2.0
+  }
 }

@@ -21,20 +21,23 @@ Rectangle {
         anchors.margins: theme ? theme.compactPanelPadding : 12
         spacing: 4
         Text {
+            Layout.fillWidth: true
             text: card.caption
             color: theme ? theme.textMuted : "#778896"
             font.family: theme ? theme.displayFontFamily : "Segoe UI Semibold"
             font.pixelSize: theme ? theme.labelFontSize : 12
             font.letterSpacing: 1.0
+            horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
         }
         Text {
             text: card.value
             color: card.valueColor
-            font.family: theme ? theme.numericFontFamily : "Cascadia Mono"
+            font.family: theme ? theme.numericFontFamily : "Inter"
             font.pixelSize: theme ? theme.metricFontSize : 30
             font.bold: true
             Layout.fillWidth: true
             elide: Text.ElideRight
+            horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
         }
         Text {
             visible: card.detail.length > 0
@@ -44,6 +47,7 @@ Rectangle {
             font.pixelSize: theme ? theme.labelFontSize : 12
             Layout.fillWidth: true
             elide: Text.ElideRight
+            horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
         }
     }
 }

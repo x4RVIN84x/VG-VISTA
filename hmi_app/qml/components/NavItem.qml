@@ -8,6 +8,7 @@ Button {
     property var theme
     property bool selected: false
     property string glyph: ""
+    property color iconColor: theme ? theme.accent : "#20A7F5"
 
     implicitHeight: 52
     leftPadding: 14
@@ -18,12 +19,22 @@ Button {
 
     contentItem: RowLayout {
         spacing: 12
-        Text {
-            text: control.glyph
-            color: control.selected ? (theme ? theme.accent : "#20A7F5") : (theme ? theme.textMuted : "#778896")
-            font.pixelSize: 18
-            Layout.preferredWidth: 20
-            horizontalAlignment: Text.AlignHCenter
+        Rectangle {
+            Layout.preferredWidth: 34
+            Layout.preferredHeight: 34
+            radius: 9
+            color: Qt.rgba(control.iconColor.r, control.iconColor.g, control.iconColor.b, control.selected ? 0.24 : (control.hovered ? 0.16 : 0.09))
+            border.width: 1
+            border.color: Qt.rgba(control.iconColor.r, control.iconColor.g, control.iconColor.b, control.selected ? 0.72 : 0.28)
+            Behavior on color { ColorAnimation { duration: theme ? theme.animationFast : 100 } }
+            Text {
+                anchors.centerIn: parent
+                text: control.glyph
+                color: control.selected ? control.iconColor : (theme ? theme.textSecondary : "#B3C1CC")
+                font.family: "Segoe UI Symbol"
+                font.pixelSize: 17
+                font.bold: control.selected
+            }
         }
         Text {
             text: control.text
@@ -31,6 +42,8 @@ Button {
             font: control.font
             Layout.fillWidth: true
             elide: Text.ElideRight
+            horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
+            verticalAlignment: Text.AlignVCenter
         }
         Rectangle {
             visible: control.selected

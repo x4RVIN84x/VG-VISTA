@@ -37,6 +37,11 @@ def brand_icon_path() -> Path:
     return qml_directory() / "assets" / "venus-glass-logo.png"
 
 
+def font_directory() -> Path:
+    """Return bundled UI fonts included in source and standalone builds."""
+    return qml_directory() / "assets" / "fonts"
+
+
 def workstation_data_directory() -> Path:
     """Return a writable data directory that survives application upgrades.
 

@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import QtQuick.Window 2.15
 import "components" as Components
 import "pages" as Pages
 
@@ -11,24 +12,86 @@ ApplicationWindow {
     height: 960
     minimumWidth: 1120
     minimumHeight: 720
-    visible: true
+    // An operator station starts borderless and fullscreen.  A technician can
+    // opt into a normal, decorated window only with VG_VISTA_WINDOWED=1.
+    property bool developerWindowed: startup.windowed
+    visible: false
+    Component.onCompleted: {
+        if (developerWindowed)
+            show()
+        else
+            showFullScreen()
+    }
     title: vista.productName + " · " + vista.productSubtitle
     color: theme.appBackground
+    LayoutMirroring.enabled: theme.rightToLeft
+    LayoutMirroring.childrenInherit: true
 
     Components.VistaTheme {
         id: theme
     }
 
     property int currentPage: 0
+    onCurrentPageChanged: {
+        // Calibration is an exclusive operating mode, but the handoff is
+        // automatic: stop inspection logic while retaining the warm shared
+        // camera so the operator never has to press STOP first.
+        if (currentPage === 1 && vista)
+            vista.enterCalibrationMode()
+        else if (vista)
+            vista.leaveCalibrationMode()
+        // Reports are derived from the durable store and the live recipe list.
+        // Refresh on entry so language, recipe creation/removal, and new
+        // inspection records cannot leave the page showing a stale model.
+        if (currentPage === 2 && vista)
+            vista.refreshReports()
+    }
+    // Reading this property makes the static labels re-evaluate when the
+    // persisted language preference changes at runtime.
+    readonly property string interfaceLanguage: i18n ? i18n.language : "en"
+    function trText(source) {
+        return interfaceLanguage === "fa" && i18n ? i18n.tr(source) : source
+    }
+    readonly property var navigationDefinitions: ({
+        "auto": { "key": "auto", "label": window.trText("Auto Inspection"), "glyph": "▶", "iconColor": "#2BCB7F", "page": 0 },
+        "calibration": { "key": "calibration", "label": window.trText("Calibration"), "glyph": "⌖", "iconColor": "#20A7F5", "page": 1 },
+        "reports": { "key": "reports", "label": window.trText("Reports"), "glyph": "▥", "iconColor": "#A78BFA", "page": 2 },
+        "manual": { "key": "manual", "label": window.trText("Manual Test"), "glyph": "✦", "iconColor": "#F0A11A", "page": 3 },
+        "options": { "key": "options", "label": window.trText("Options"), "glyph": "⚙", "iconColor": "#7F9BB1", "page": 4 }
+    })
+    readonly property var navigationItems: {
+        var order = vista ? vista.navigationOrder : ["auto", "calibration", "reports", "manual", "options"]
+        var items = []
+        for (var index = 0; index < order.length; ++index) {
+            var item = navigationDefinitions[order[index]]
+            if (item)
+                items.push(item)
+        }
+        return items
+    }
 
     Rectangle {
         anchors.fill: parent
         color: theme.appBackground
+        opacity: splash.complete ? 1 : 0
+        visible: opacity > 0.01
+
+        Behavior on opacity {
+            NumberAnimation { duration: theme.animationStandard; easing.type: Easing.OutCubic }
+        }
     }
 
     ColumnLayout {
+        id: operatorWorkspace
         anchors.fill: parent
         spacing: 0
+        enabled: splash.complete
+        opacity: splash.complete ? 1 : 0
+        visible: opacity > 0.01
+
+        Behavior on opacity {
+            NumberAnimation { duration: theme.animationStandard; easing.type: Easing.OutCubic }
+        }
 
         Rectangle {
             Layout.fillWidth: true
@@ -78,11 +141,13 @@ ApplicationWindow {
                     Layout.preferredWidth: 300
 
                     Text {
-                        text: "ACTIVE RECIPE"
+                        text: window.trText("ACTIVE RECIPE")
                         color: theme.textMuted
                         font.family: theme.displayFontFamily
                         font.pixelSize: theme.labelFontSize
                         font.letterSpacing: 1.0
+                        Layout.fillWidth: true
+                        horizontalAlignment: theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
                     }
                     ComboBox {
                         id: recipeSelector
@@ -90,7 +155,7 @@ ApplicationWindow {
                         implicitHeight: theme.compactControlHeight
                         model: vista.recipes
                         currentIndex: Math.max(0, vista.recipes.indexOf(vista.currentRecipe))
-                        enabled: !vista.running && vista.recipes.length > 0
+                        enabled: !vista.running && !vista.cameraConnecting && !vista.manualTestBusy && vista.recipes.length > 0
                         font.family: theme.fontFamily
                         font.pixelSize: theme.bodyFontSize
 
@@ -99,10 +164,11 @@ ApplicationWindow {
                         contentItem: Text {
                             leftPadding: theme.space3
                             rightPadding: theme.space8
-                            text: recipeSelector.displayText
+                            text: window.trText(recipeSelector.displayText)
                             color: recipeSelector.enabled ? theme.textPrimary : theme.textMuted
                             font: recipeSelector.font
                             verticalAlignment: Text.AlignVCenter
+                            horizontalAlignment: theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
                             elide: Text.ElideRight
                         }
                         background: Rectangle {
@@ -159,7 +225,7 @@ ApplicationWindow {
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: String(vista.statusCode).replace(/_/g, " ")
+                            text: window.trText(String(vista.statusCode).replace(/_/g, " "))
                             color: theme.textPrimary
                             font.family: theme.displayFontFamily
                             font.pixelSize: theme.labelFontSize
@@ -189,7 +255,7 @@ ApplicationWindow {
                     spacing: theme.space2
 
                     Text {
-                        text: "WORKSPACE"
+                        text: window.trText("WORKSPACE")
                         color: theme.textMuted
                         font.family: theme.displayFontFamily
                         font.pixelSize: theme.labelFontSize
@@ -198,45 +264,18 @@ ApplicationWindow {
                         Layout.topMargin: theme.space2
                     }
 
-                    Components.NavItem {
-                        Layout.fillWidth: true
-                        theme: theme
-                        text: "Auto Inspection"
-                        glyph: "◉"
-                        selected: window.currentPage === 0
-                        onClicked: window.currentPage = 0
-                    }
-                    Components.NavItem {
-                        Layout.fillWidth: true
-                        theme: theme
-                        text: "Calibration"
-                        glyph: "◇"
-                        selected: window.currentPage === 1
-                        onClicked: window.currentPage = 1
-                    }
-                    Components.NavItem {
-                        Layout.fillWidth: true
-                        theme: theme
-                        text: "Reports"
-                        glyph: "▥"
-                        selected: window.currentPage === 2
-                        onClicked: window.currentPage = 2
-                    }
-                    Components.NavItem {
-                        Layout.fillWidth: true
-                        theme: theme
-                        text: "Manual Test"
-                        glyph: "◌"
-                        selected: window.currentPage === 3
-                        onClicked: window.currentPage = 3
-                    }
-                    Components.NavItem {
-                        Layout.fillWidth: true
-                        theme: theme
-                        text: "Options"
-                        glyph: "⚙"
-                        selected: window.currentPage === 4
-                        onClicked: window.currentPage = 4
+                    Repeater {
+                        model: window.navigationItems
+                        delegate: Components.NavItem {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            theme: theme
+                            text: modelData.label
+                            glyph: modelData.glyph
+                            iconColor: modelData.iconColor
+                            selected: window.currentPage === modelData.page
+                            onClicked: window.currentPage = modelData.page
+                        }
                     }
 
                     Item { Layout.fillHeight: true }
@@ -254,14 +293,16 @@ ApplicationWindow {
                             anchors.margins: theme.space3
                             spacing: 4
                             Text {
-                                text: "SYSTEM STATUS"
+                                Layout.fillWidth: true
+                                text: window.trText("SYSTEM STATUS")
                                 color: theme.textMuted
                                 font.family: theme.displayFontFamily
                                 font.pixelSize: 10
                                 font.letterSpacing: 1.0
+                                horizontalAlignment: theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
                             }
                             Text {
-                                text: vista.plcSummary
+                                text: window.trText(vista.plcSummary)
                                 color: theme.textSecondary
                                 font.family: theme.fontFamily
                                 font.pixelSize: 11
@@ -269,6 +310,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 maximumLineCount: 3
                                 elide: Text.ElideRight
+                                horizontalAlignment: theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
                             }
                         }
                     }
@@ -303,5 +345,7 @@ ApplicationWindow {
         id: splash
         z: 100
         theme: theme
+        startupState: startup
+        vista: vista
     }
 }

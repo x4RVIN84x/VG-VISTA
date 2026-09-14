@@ -8,6 +8,12 @@ import QtQuick 2.15
 QtObject {
     id: theme
 
+    // Saved per-workstation by the Options page.  Scaling centralized tokens
+    // gives touch targets and core text a predictable accessibility response
+    // instead of resizing only one screen's buttons.
+    readonly property real interfaceScale: (typeof vista !== "undefined" && vista) ? Math.max(0.8, Math.min(1.4, vista.controlSizePercent / 100.0)) : 1.0
+    readonly property bool rightToLeft: (typeof vista !== "undefined" && vista) ? vista.interfaceLanguage === "fa" : false
+
     // Brand-neutral industrial dark palette. The high contrast is deliberate:
     // this app is intended for long shifts and bright factory environments.
     readonly property color appBackground: "#090E13"
@@ -57,29 +63,31 @@ QtObject {
 
     // Sizing keeps touch targets practical while retaining a dense control-room
     // layout. Scale these later through the accessibility setting, not locally.
-    readonly property int controlHeight: 44
-    readonly property int compactControlHeight: 36
-    readonly property int navRailWidth: 244
-    readonly property int topBarHeight: 72
-    readonly property int statusRibbonHeight: 116
+    readonly property int controlHeight: Math.round(44 * interfaceScale)
+    readonly property int compactControlHeight: Math.round(36 * interfaceScale)
+    readonly property int navRailWidth: Math.round(244 * Math.min(interfaceScale, 1.18))
+    readonly property int topBarHeight: Math.round(72 * interfaceScale)
+    readonly property int statusRibbonHeight: Math.round(128 * interfaceScale)
     readonly property int radiusSmall: 6
     readonly property int radiusMedium: 10
     readonly property int radiusLarge: 14
     readonly property int borderWidth: 1
     readonly property int focusBorderWidth: 2
 
-    // Typography deliberately favors installed Windows fonts and tabular
-    // figures for measurements, timestamps, recipes, and PLC values.
-    readonly property string fontFamily: "Segoe UI"
-    readonly property string displayFontFamily: "Segoe UI Semibold"
-    readonly property string numericFontFamily: "Cascadia Mono"
-    readonly property int labelFontSize: 12
-    readonly property int bodyFontSize: 14
-    readonly property int controlFontSize: 15
-    readonly property int sectionFontSize: 18
-    readonly property int pageTitleFontSize: 28
-    readonly property int metricFontSize: 32
-    readonly property int heroStatusFontSize: 42
+    // These families are registered from packaged assets before QML loads, so
+    // typography is identical on commissioning PCs and standalone installs.
+    readonly property string latinFontFamily: (typeof vgLatinFontFamily !== "undefined" && vgLatinFontFamily) ? vgLatinFontFamily : "Segoe UI"
+    readonly property string persianFontFamily: (typeof vgPersianFontFamily !== "undefined" && vgPersianFontFamily) ? vgPersianFontFamily : latinFontFamily
+    readonly property string fontFamily: rightToLeft ? persianFontFamily : latinFontFamily
+    readonly property string displayFontFamily: fontFamily
+    readonly property string numericFontFamily: fontFamily
+    readonly property int labelFontSize: Math.round(12 * interfaceScale)
+    readonly property int bodyFontSize: Math.round(14 * interfaceScale)
+    readonly property int controlFontSize: Math.round(15 * interfaceScale)
+    readonly property int sectionFontSize: Math.round(18 * interfaceScale)
+    readonly property int pageTitleFontSize: Math.round(28 * interfaceScale)
+    readonly property int metricFontSize: Math.round(32 * interfaceScale)
+    readonly property int heroStatusFontSize: Math.round(42 * interfaceScale)
 
     // Motion must support clear feedback without making alarms visually noisy.
     readonly property int animationFast: 100
@@ -98,7 +106,7 @@ QtObject {
             return failColor
         if (normalized === "BASEPLATE_WARNING" || normalized === "BASEPLATE_MISSING" || normalized === "BASEPLATE NOT FOUND")
             return baseplateMissingColor
-        if (normalized === "TRACKING" || normalized === "SEARCH")
+        if (normalized === "CAMERA_CONNECTING" || normalized === "TRACKING" || normalized === "SEARCH")
             return trackingColor
         return readyColor
     }

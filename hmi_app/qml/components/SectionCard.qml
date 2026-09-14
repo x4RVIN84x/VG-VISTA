@@ -21,12 +21,15 @@ Rectangle {
         spacing: theme ? theme.space4 : 16
         ColumnLayout {
             id: header
+            Layout.fillWidth: true
             spacing: 3
             Text {
+                Layout.fillWidth: true
                 text: card.title
                 color: theme ? theme.textPrimary : "white"
                 font.family: theme ? theme.displayFontFamily : "Segoe UI Semibold"
                 font.pixelSize: theme ? theme.sectionFontSize : 18
+                horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
             }
             Text {
                 visible: card.subtitle.length > 0
@@ -36,6 +39,7 @@ Rectangle {
                 font.pixelSize: theme ? theme.bodyFontSize : 14
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
+                horizontalAlignment: theme && theme.rightToLeft ? Text.AlignRight : Text.AlignLeft
             }
         }
         ColumnLayout {
