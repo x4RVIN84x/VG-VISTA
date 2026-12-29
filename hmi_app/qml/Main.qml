@@ -31,6 +31,48 @@ ApplicationWindow {
         id: theme
     }
 
+    function saveDiagnosticFrame() {
+        if (!vista)
+            return
+        vista.saveDiagnosticFrame()
+        diagnosticNotice.open()
+        diagnosticNoticeTimer.restart()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+D"
+        context: Qt.ApplicationShortcut
+        enabled: splash.complete
+        onActivated: window.saveDiagnosticFrame()
+    }
+
+    Popup {
+        id: diagnosticNotice
+        x: (window.width - width) / 2
+        y: theme.topBarHeight + theme.space3
+        width: Math.min(window.width - 48, 900)
+        padding: theme.space4
+        z: 110
+        background: Rectangle {
+            color: theme.surfaceRaised
+            radius: theme.radiusMedium
+            border.color: theme.borderStrong
+        }
+        contentItem: Text {
+            text: vista ? vista.diagnosticMessage : ""
+            color: theme.textPrimary
+            font.family: theme.fontFamily
+            font.pixelSize: theme.bodyFontSize
+            wrapMode: Text.WrapAnywhere
+        }
+    }
+
+    Timer {
+        id: diagnosticNoticeTimer
+        interval: 7000
+        onTriggered: diagnosticNotice.close()
+    }
+
     property int currentPage: 0
     onCurrentPageChanged: {
         // Calibration is an exclusive operating mode, but the handoff is
@@ -135,6 +177,16 @@ ApplicationWindow {
                 }
 
                 Item { Layout.fillWidth: true }
+
+                Button {
+                    visible: window.currentPage === 1
+                    text: window.trText("SAVE FRAME")
+                    implicitHeight: theme.compactControlHeight
+                    font.family: theme.fontFamily
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Save raw diagnostic image · Ctrl+Shift+D"
+                    onClicked: window.saveDiagnosticFrame()
+                }
 
                 ColumnLayout {
                     spacing: 3

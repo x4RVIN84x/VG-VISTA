@@ -7,12 +7,16 @@ the conveyor or access PLC transport code directly.
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+import json
 from pathlib import Path
 from threading import Event, RLock
 import time
 from typing import Any, Optional
+from uuid import uuid4
 
 import cv2
 
@@ -21,6 +25,7 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtQuick import QQuickImageProvider
 
 from hmi_app.core.engine import QCPreviewEngine
+from hmi_app.core.models import QCFrameOutput, Recipe
 from hmi_app.core.recipe_manager import RecipeManager
 from hmi_app.core.report_store import ReportStore
 from hmi_app.io.camera import OpenCVCamera
@@ -45,6 +50,8 @@ from hmi_app.vista_calibration_writer import CalibrationToleranceWriter
 from hmi_app.vista_localization import VistaLocalization
 from hmi_app.vista_recipe_creation import RecipeCreationService
 from hmi_app.vista_recipe_lifecycle import RecipeLifecycleService
+from hmi_app.staged_vision import load_staged_vision_recipe
+from hmi_app.vista_processing import control_groups, process_stages
 from hmi_app.vista_reports import VistaReportsFacade
 from hmi_app.vista_settings import VistaSettingsPersistenceError, VistaSettingsService
 
@@ -62,9 +69,14 @@ class VistaFrameProvider(QQuickImageProvider):
         if frame is None:
             return
         try:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            height, width, channels = rgb.shape
-            image = QImage(rgb.data, width, height, channels * width, QImage.Format.Format_RGB888).copy()
+            if frame.ndim == 2:
+                gray = frame.copy(order="C")
+                height, width = gray.shape
+                image = QImage(gray.data, width, height, width, QImage.Format.Format_Grayscale8).copy()
+            else:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                height, width, channels = rgb.shape
+                image = QImage(rgb.data, width, height, channels * width, QImage.Format.Format_RGB888).copy()
         except Exception:
             return
         with self._lock:
@@ -215,8 +227,12 @@ class VistaController(QObject):
     reportDataChanged = Signal()
     calibrationChanged = Signal()
     calibrationDataChanged = Signal()
+    processingControlsChanged = Signal()
+    processingChanged = Signal()
+    _processingFinished = Signal(int, object)
     settingsChanged = Signal()
     manualTestChanged = Signal()
+    diagnosticChanged = Signal()
 
     def __init__(self, repo_root: str | Path, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -231,6 +247,15 @@ class VistaController(QObject):
         # Calibration gets its own engine so live setup diagnostics can run
         # without touching Auto Mode confidence, reporting, or PLC state.
         self._calibration_engine = QCPreviewEngine()
+        self._processing_engine = QCPreviewEngine()
+        self._processing_engine.settings.stable_need = 1
+        self._processing_engine.settings.stab_every_n = 1
+        self._processing_engine.settings.compute_proc = True
+        self._processing_engine.settings.render_proc_overview = False
+        self._processing_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="calibration-process")
+        self._processing_job: Optional[Future[QCFrameOutput]] = None
+        self._processing_revision = 0
+        self._processingFinished.connect(self._receive_processing_frame, Qt.ConnectionType.QueuedConnection)
         self._report_store = ReportStore(workstation_data_directory() / "inspection_history.sqlite3")
         self._reports_facade = VistaReportsFacade(self._report_store)
         self._calibration_facade = CalibrationFacade(self._recipe_manager)
@@ -261,6 +286,7 @@ class VistaController(QObject):
         self._manual_result_code = "READY"
         self._manual_metrics: list[dict[str, Any]] = []
         self._manual_view_mode = "OVERLAY"
+        self._diagnostic_message = "Save a raw diagnostic frame with Ctrl+Shift+D"
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._process_frame)
@@ -324,6 +350,21 @@ class VistaController(QObject):
         self._calibration_status = "Waiting for live calibration diagnostics"
         self._calibration_baseplate_text = "Waiting for fitted glass notch"
         self._calibration_metrics: list[dict[str, Any]] = []
+        self._calibration_saved_recipe: Optional[Recipe] = None
+        self._processing_drafts: dict[str, dict[str, float]] = {}
+        self._processing_show_saved = False
+        self._processing_message = "Adjustments are preview-only until saved to this recipe."
+        self._processing_stage = "base_closed"
+        self._processing_source = "LIVE"
+        self._processing_sample = None
+        self._processing_output = None
+        self._processing_stage_ready = False
+        self._calibration_refresh_pending = False
+        self._calibration_reset_pending = False
+        self._offline_processing_timer = QTimer(self)
+        self._offline_processing_timer.setSingleShot(True)
+        self._offline_processing_timer.setInterval(self._preview_timer.interval())
+        self._offline_processing_timer.timeout.connect(self._publish_standby_preview)
         self._settings_message = "Preferences are saved for this workstation."
 
         settings = self._settings_service.settings
@@ -393,6 +434,10 @@ class VistaController(QObject):
     @Property(str, notify=inspectionChanged)
     def currentRecipe(self) -> str:  # noqa: N802
         return self._current_recipe
+
+    @Property(str, notify=diagnosticChanged)
+    def diagnosticMessage(self) -> str:  # noqa: N802
+        return self._diagnostic_message
 
     @Property(bool, notify=inspectionChanged)
     def running(self) -> bool:
@@ -689,6 +734,74 @@ class VistaController(QObject):
     def calibrationMetrics(self) -> list[dict[str, Any]]:  # noqa: N802
         return list(self._calibration_metrics)
 
+    @Property("QVariantList", notify=processingControlsChanged)
+    def calibrationProcessingControls(self) -> list[dict[str, Any]]:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        if recipe is None:
+            return []
+        groups = control_groups(recipe.cfg)
+        saved = {control.key: control.value(recipe.cfg) for _, controls in groups for control in controls}
+        return [{"title": group, "controls": [
+            {"key": control.key, "title": control.title, "min": min(control.minimum, saved[control.key]),
+             "max": max(control.maximum, saved[control.key]), "step": control.step,
+             "guide": control.guide, "unit": control.unit,
+             "saved": saved[control.key],
+             "companionSaved": saved.get(control.key.replace("canny_high", "canny_low")
+                                         if control.key.endswith("canny_high")
+                                         else control.key.replace("canny_low", "canny_high"))}
+            for control in controls
+        ]} for group, controls in groups]
+
+    @Property("QVariantList", notify=processingControlsChanged)
+    def calibrationProcessingStages(self) -> list[dict[str, str]]:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        return process_stages(recipe.cfg) if recipe is not None else []
+
+    @Property("QVariantMap", notify=processingControlsChanged)
+    def calibrationProcessingRecipe(self) -> dict[str, Any]:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        return {"hasGolden": bool(recipe and recipe.golden_image_path)}
+
+    @Property("QVariantMap", notify=processingChanged)
+    def calibrationProcessing(self) -> dict[str, Any]:  # noqa: N802
+        return {
+            "draft": dict(self._processing_draft()),
+            "showSaved": self._processing_show_saved,
+            "message": self._processing_message,
+            "source": self._processing_source,
+            "stage": self._processing_stage,
+            "stageReady": self._processing_stage_ready,
+            "hasFrame": self._processing_output is not None,
+        }
+
+    @Property(str, notify=calibrationChanged)
+    def calibrationProcessingEvidence(self) -> str:  # noqa: N802
+        out = self._processing_output
+        if out is None:
+            return ""
+        stab = out.stab_info or {}
+        base = out.detector_dbg or {}
+        notch = stab.get("current_dark_debug") or stab.get("legacy_lines_debug") or {}
+        translate = self._localization.tr
+        parts = []
+        if notch:
+            if stab.get("measurement_datum_valid"):
+                parts.append(translate("Notch fit available"))
+            else:
+                reason = notch.get("reason") if not notch.get("ok") else stab.get("reason")
+                parts.append(translate("No valid notch datum") + (": " + reason.replace("_", " ") if reason and reason != "ok" else ""))
+        if stab.get("baseplate_fresh"):
+            parts.append(translate("Baseplate detected"))
+            if base.get("stage") == "padded_full":
+                parts.append(translate("Expanded search window"))
+        elif base:
+            parts.append(translate("No current baseplate") + ": " + str(base.get("reason", "not found")).replace("_", " "))
+            rejected = base.get("rejection_counts") or {}
+            if rejected:
+                reason = max(rejected, key=rejected.get)
+                parts.append(translate("Most common rejection") + f": {reason.replace('_', ' ')} ({rejected[reason]})")
+        return " · ".join(parts)
+
     @Property("QVariantMap", notify=settingsChanged)
     def workstationSettings(self) -> dict[str, Any]:  # noqa: N802
         return self._settings_service.as_mapping()
@@ -863,9 +976,12 @@ class VistaController(QObject):
         if not target:
             self._set_calibration_workflow_failure("", "Select a recipe before capturing a golden reference.")
             return
-        calibration_recipe = self._calibration_engine.recipe or self._engine.recipe
+        calibration_recipe = self._calibration_saved_recipe
+        if self._processing_draft():
+            self._set_calibration_workflow_failure(target, "Save or discard the image adjustments before capturing a golden reference.")
+            return
         if calibration_recipe is None:
-            self._set_calibration_workflow_failure(target, "Load a compatible source recipe in the application header before capturing.")
+            self._set_calibration_workflow_failure(target, "Load the selected recipe's setup diagnostics before capturing.")
             return
         frame = None
         if self._camera_worker is not None and self._camera_ready:
@@ -933,9 +1049,12 @@ class VistaController(QObject):
         self._calibration_workflow_result = result.as_dict()
         self._calibration_message = result.message if result.succeeded else "; ".join(result.errors) or result.message
         if result.succeeded:
+            if self._calibration_saved_recipe is not None:
+                self._processing_drafts.pop(self._calibration_saved_recipe.config_path, None)
             self._recipes = self._recipe_manager.list_recipes()
             self._calibration_recipe = self._current_recipe
             self.recipesChanged.emit()
+            self._configure_calibration_engine()
         self._refresh_calibration_snapshot()
 
     @Slot()
@@ -1042,6 +1161,9 @@ class VistaController(QObject):
         if not self._calibration_live_active:
             return
         self._calibration_live_active = False
+        self._reset_processing_source()
+        self._offline_processing_timer.stop()
+        self.processingChanged.emit()
         self._calibration_result_code = "SEARCH"
         self._calibration_status = "Calibration diagnostics paused"
         self._calibration_baseplate_text = "Waiting for fitted glass notch"
@@ -1054,9 +1176,122 @@ class VistaController(QObject):
         if selected not in {"OVERLAY", "PROC", "RAW"} or selected == self._calibration_view_mode:
             return
         self._calibration_view_mode = selected
-        self._calibration_engine.settings.view_mode = selected
-        self._calibration_engine.settings.compute_proc = selected == "PROC"
+        self._reset_processing_source()
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingChanged.emit()
         self.calibrationChanged.emit()
+
+    @Slot(str)
+    def setCalibrationProcessingStage(self, stage: str) -> None:  # noqa: N802
+        if stage == self._processing_stage or not any(item["key"] == stage for item in self.calibrationProcessingStages):
+            return
+        self._processing_stage = stage
+        if self._calibration_view_mode == "PROC":
+            self._display_processing_stage()
+        self.processingChanged.emit()
+
+    @Slot(str)
+    def setCalibrationProcessingSource(self, source: str) -> None:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        if self._calibration_view_mode != "PROC" or recipe is None or source == self._processing_source:
+            return
+        if source == "GOLDEN" and recipe.golden_image_path:
+            sample = recipe.golden_bgr
+        elif source == "FROZEN" and self._camera_ready and self._camera_worker is not None:
+            _, frame = self._camera_worker.take_latest_frame()
+            if frame is None:
+                return
+            sample = frame.copy()
+        elif source == "LIVE":
+            sample = None
+        else:
+            return
+        self._processing_source = source
+        self._processing_sample = sample
+        self._processing_output = None
+        self._processing_stage_ready = False
+        self._processing_show_saved = False
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingChanged.emit()
+
+    @Slot(bool)
+    def showSavedCalibrationProcessing(self, show_saved: bool) -> None:  # noqa: N802
+        if self._processing_sample is None or not self._processing_draft() or self._processing_show_saved == show_saved:
+            return
+        self._processing_show_saved = show_saved
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingChanged.emit()
+
+    @Slot(str, float)
+    def setCalibrationProcessingValue(self, key: str, value: float) -> None:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        if recipe is None or not self._calibration_live_active or self._running or self._manual_busy:
+            return
+        controls = {control.key: control for _, group in control_groups(recipe.cfg) for control in group}
+        if key not in controls:
+            return
+        control = controls[key]
+        draft = self._processing_draft()
+        try:
+            adjusted = control.adjusted(value)
+            if "canny_" in key:
+                prefix = "rectangular_" if key.startswith("rectangular_") else ""
+                low_key, high_key = prefix + "canny_low", prefix + "canny_high"
+                candidate = {**recipe.cfg, **draft, key: adjusted}
+                if controls[low_key].value(candidate) >= controls[high_key].value(candidate):
+                    raise ValueError("The edge linking threshold must be lower than the strong-edge threshold.")
+        except ValueError as exc:
+            self._processing_message = str(exc)
+            self.processingChanged.emit()
+            return
+        if adjusted == control.value(recipe.cfg):
+            draft.pop(key, None)
+        else:
+            draft[key] = adjusted
+        stage_changed = control.stage != self._processing_stage
+        self._processing_show_saved = False
+        self._processing_stage = control.stage
+        if stage_changed:
+            self._processing_stage_ready = False
+        if self._calibration_view_mode != "PROC":
+            self.setCalibrationViewMode("PROC")
+        self._processing_message = "Unsaved adjustments · preview only" if draft else "Using saved processing settings."
+        self._schedule_calibration_refresh(reset_engine=True)
+        self.processingChanged.emit()
+
+    @Slot()
+    def discardCalibrationProcessing(self) -> None:  # noqa: N802
+        self._processing_draft().clear()
+        self._processing_show_saved = False
+        self._processing_message = "Using saved processing settings."
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingChanged.emit()
+
+    @Slot()
+    def saveCalibrationProcessing(self) -> None:  # noqa: N802
+        recipe = self._calibration_saved_recipe
+        draft = self._processing_draft()
+        if recipe is None or not draft or self._running or self._camera_connecting or self._manual_busy:
+            return
+        try:
+            config = self._recipe_lifecycle_service.save_processing(recipe, draft)
+        except (OSError, ValueError) as exc:
+            self._processing_message = f"Processing settings were not saved: {exc}"
+            self.processingChanged.emit()
+            return
+        if not recipe.golden_image_path:
+            # Keep the staged detector defaults in memory, not in unrelated on-disk fields.
+            config = {**recipe.cfg, **config}
+        self._calibration_saved_recipe = replace(recipe, cfg=config)
+        self._apply_calibration_engine_recipe()
+        draft.clear()
+        if self._engine.recipe is not None and self._engine.recipe.config_path == recipe.config_path:
+            self._engine.set_recipe(replace(self._engine.recipe, cfg=deepcopy(config)))
+        self._processing_show_saved = False
+        self._processing_message = "Processing settings saved to this recipe."
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingControlsChanged.emit()
+        self.processingChanged.emit()
 
     @Slot()
     def refreshReports(self) -> None:  # noqa: N802
@@ -1233,6 +1468,68 @@ class VistaController(QObject):
             self._settings_message = f"Defaults were not restored: {exc}"
             self.settingsChanged.emit()
 
+    @Slot(result=str)
+    def saveDiagnosticFrame(self) -> str:  # noqa: N802
+        """Export a copy from the existing stream without recording an inspection."""
+
+        if self._camera_worker is None or not self._camera_ready:
+            self._diagnostic_message = "Frame not saved: the shared camera is not ready."
+            self.diagnosticChanged.emit()
+            return ""
+
+        written_paths: list[Path] = []
+        try:
+            sequence, latest = self._camera_worker.take_latest_frame()
+            if latest is None or getattr(latest, "size", 0) == 0:
+                self._diagnostic_message = "Frame not saved: no live camera frame is available yet."
+                self.diagnosticChanged.emit()
+                return ""
+            # Never annotate, resize or hand the shared camera buffer to an
+            # encoder: other consumers continue using the same live stream.
+            frame = latest.copy()
+            height, width = frame.shape[:2]
+            exported_at = datetime.now(timezone.utc)
+            encoded_ok, encoded = cv2.imencode(".png", frame)
+            if not encoded_ok:
+                raise ValueError("the raw camera frame could not be encoded as PNG")
+
+            directory = self._repo_root / "output" / "diagnostics"
+            directory.mkdir(parents=True, exist_ok=True)
+            stem = f"raw_{exported_at:%Y%m%dT%H%M%S_%fZ}_{int(sequence)}_{uuid4().hex[:8]}"
+            image_path = directory / f"{stem}.png"
+            metadata_path = directory / f"{stem}.json"
+            metadata = {
+                "exported_at_utc": exported_at.isoformat(),
+                "frame_sequence": int(sequence),
+                "width": int(width),
+                "height": int(height),
+                "auto_recipe": self._current_recipe,
+                "calibration_recipe": self._calibration_recipe,
+            }
+            # Exclusive writes protect previous evidence even if a filename
+            # collision occurs. Remove only files created by this request on
+            # failure, so an incomplete export is never presented as success.
+            with image_path.open("xb") as stream:
+                written_paths.append(image_path)
+                stream.write(encoded.tobytes())
+            with metadata_path.open("x", encoding="utf-8") as stream:
+                written_paths.append(metadata_path)
+                json.dump(metadata, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+        except (OSError, ValueError, TypeError, AttributeError, cv2.error) as exc:
+            for path in written_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            self._diagnostic_message = f"Frame not saved: {exc}"
+            self.diagnosticChanged.emit()
+            return ""
+
+        self._diagnostic_message = f"Raw frame saved: {image_path}"
+        self.diagnosticChanged.emit()
+        return str(image_path)
+
     @Slot(str)
     def runManualTest(self, view_mode: str = "OVERLAY") -> None:  # noqa: N802
         """Run one clearly labelled diagnostic inspection without recording it."""
@@ -1308,6 +1605,8 @@ class VistaController(QObject):
         self._shutting_down = True
         self.stopInspection()
         self._preview_timer.stop()
+        self._offline_processing_timer.stop()
+        self._processing_executor.shutdown(wait=True, cancel_futures=True)
         worker = self._camera_worker
         if worker is not None and worker.isRunning():
             worker.stop()
@@ -1512,25 +1811,121 @@ class VistaController(QObject):
         """Load the selected setup recipe without changing Auto's engine."""
 
         recipe = None
+        load_error = ""
         target = self._calibration_recipe or self._current_recipe
         if target:
             try:
-                recipe = self._recipe_manager.load(target)
-            except Exception:
-                # A newly staged recipe has no golden reference yet. Keep
-                # diagnostics useful with the loaded production geometry
-                # until its first reference is captured.
-                recipe = deepcopy(self._engine.recipe)
+                recipe = load_staged_vision_recipe(self._recipe_manager, target)
+                if recipe is None:
+                    recipe = self._recipe_manager.load(target)
+            except Exception as exc:
+                load_error = f"Calibration recipe could not be loaded: {exc}"
+        self._calibration_saved_recipe = recipe
+        self._reset_processing_source()
+        self._processing_message = (
+            "Unsaved adjustments · preview only" if self._processing_draft()
+            else "Adjustments are preview-only until saved to this recipe."
+        )
+        if not any(stage["key"] == self._processing_stage for stage in self.calibrationProcessingStages):
+            self._processing_stage = "base_closed"
+        self._apply_calibration_engine_recipe()
+        self._schedule_calibration_refresh(reset_engine=True, invalidate=True)
+        self.processingControlsChanged.emit()
+        self.processingChanged.emit()
+        if recipe is None:
+            self._calibration_result_code = "SETUP_REQUIRED"
+            self._calibration_status = load_error or "Load a recipe to start diagnostics"
+            self._calibration_metrics = []
+
+    def _processing_draft(self) -> dict[str, float]:
+        recipe = self._calibration_saved_recipe
+        return self._processing_drafts.setdefault(recipe.config_path, {}) if recipe is not None else {}
+
+    def _reset_processing_source(self) -> None:
+        self._processing_source = "LIVE"
+        self._processing_sample = None
+        self._processing_show_saved = False
+        self._processing_output = None
+        self._processing_stage_ready = False
+        self._processing_revision += 1
+
+    def _schedule_calibration_refresh(self, *, reset_engine: bool = False, invalidate: bool = False) -> None:
+        self._calibration_refresh_pending = True
+        self._calibration_reset_pending |= reset_engine
+        if invalidate:
+            self._processing_revision += 1
+            self._processing_output = None
+            self._processing_stage_ready = False
+        if self._calibration_live_active and not self._preview_timer.isActive() and not self._offline_processing_timer.isActive():
+            self._offline_processing_timer.start()
+
+    def _apply_calibration_engine_recipe(self) -> None:
+        recipe = self._calibration_saved_recipe
         if recipe is None:
             self._calibration_engine.recipe = None
-            self._calibration_result_code = "SETUP_REQUIRED"
-            self._calibration_status = "Load a recipe to start diagnostics"
-            self._calibration_metrics = []
             return
         self._calibration_engine.set_recipe(recipe)
         self._calibration_engine.settings.stable_need = 1
-        self._calibration_engine.settings.view_mode = self._calibration_view_mode
-        self._calibration_engine.settings.compute_proc = self._calibration_view_mode == "PROC"
+
+    def _run_processing_frame(self, frame: Any, recipe: Optional[Recipe]) -> QCFrameOutput:
+        if recipe is not None:
+            self._processing_engine.set_recipe(recipe)
+        out = self._processing_engine.process_frame(frame)
+        return replace(out, stab_info=dict(out.stab_info or {}))
+
+    def _submit_processing_frame(self, frame: Any, recipe: Recipe) -> None:
+        updated = None
+        if self._calibration_reset_pending:
+            config = dict(recipe.cfg)
+            if not self._processing_show_saved:
+                config.update(self._processing_draft())
+            updated = replace(recipe, cfg=config)
+            self._calibration_reset_pending = False
+        revision = self._processing_revision
+        self._processing_job = self._processing_executor.submit(self._run_processing_frame, frame, updated)
+        self._processing_job.add_done_callback(lambda job: self._processingFinished.emit(revision, job))
+
+    @Slot(int, object)
+    def _receive_processing_frame(self, revision: int, job: Future[QCFrameOutput]) -> None:
+        self._processing_job = None
+        if not self._calibration_live_active or self._calibration_view_mode != "PROC" or self._running or self._shutting_down:
+            return
+        if revision == self._processing_revision:
+            had_frame = self._processing_output is not None
+            try:
+                out = job.result()
+                self._processing_output = out
+                self._update_calibration_result(out)
+            except Exception as exc:
+                self._processing_output = None
+                self._set_calibration_processing_fault(exc)
+            self._display_processing_stage()
+            if had_frame != (self._processing_output is not None):
+                self.processingChanged.emit()
+            self.calibrationChanged.emit()
+        if self._calibration_refresh_pending and not self._preview_timer.isActive():
+            self._offline_processing_timer.start()
+
+    def _display_processing_stage(self) -> None:
+        out = self._processing_output
+        image = None
+        if out is not None:
+            if self._processing_stage == "detections":
+                image = out.overlay_bgr
+            else:
+                feeds = (out.proc_payload or {}).get("feeds", {})
+                image = feeds.get(self._processing_stage, {}).get("image")
+        ready = image is not None and image.size > 0
+        if ready:
+            self._publish_display_frame(image)
+        if ready != self._processing_stage_ready:
+            self._processing_stage_ready = ready
+            self.processingChanged.emit()
+
+    def _publish_display_frame(self, frame: Any) -> None:
+        self._frame_provider.set_bgr_frame(frame)
+        self._image_version += 1
+        self.imageVersionChanged.emit()
 
     def _on_manual_frame_captured(self, worker: Optional[VistaManualCaptureWorker], frame: Any) -> None:
         if worker is not None and worker is not self._manual_capture_worker:
@@ -1730,59 +2125,72 @@ class VistaController(QObject):
     def _publish_standby_preview(self) -> None:
         """Publish standby frames or isolated live Calibration diagnostics."""
 
-        if self._running or self._camera_worker is None or not self._camera_ready:
+        if self._running or self._manual_busy or self._shutting_down:
             return
-        frame_sequence, frame = self._camera_worker.take_latest_frame()
-        if frame is None or frame_sequence == self._last_preview_frame_sequence:
+        processing = self._calibration_live_active and self._calibration_view_mode == "PROC"
+        if processing and self._processing_job is not None:
+            return  # The next tick will take the newest camera frame, not queue this one.
+        refresh = self._calibration_live_active and self._calibration_refresh_pending
+        if processing and self._processing_sample is not None:
+            if not refresh:
+                return
+            frame = self._processing_sample
+        else:
+            if self._camera_worker is None or not self._camera_ready:
+                return
+            frame_sequence, frame = self._camera_worker.take_latest_frame()
+            if frame is None or (not refresh and frame_sequence == self._last_preview_frame_sequence):
+                return
+            self._last_preview_frame_sequence = frame_sequence
+        self._calibration_refresh_pending = False
+        if processing:
+            if self._calibration_saved_recipe is not None:
+                self._submit_processing_frame(frame, self._calibration_saved_recipe)
             return
-        self._last_preview_frame_sequence = frame_sequence
         display = frame
         if self._calibration_live_active and self._calibration_engine.recipe is not None:
             try:
                 out = self._calibration_engine.process_frame(frame)
-                state = str(getattr(out, "state", "SEARCH") or "SEARCH").upper()
-                self._calibration_result_code = "TRACKING" if state == "TRACK" else state
-                self._calibration_status = str(
-                    getattr(out, "status_text", "Live calibration diagnostics")
-                    or "Live calibration diagnostics"
-                )
-                stab = getattr(out, "stab_info", None)
-                metrics = stab.get("inspection_metrics") if isinstance(stab, dict) else []
-                self._calibration_metrics = [
-                    {
-                        "label": str(metric.get("label", "MEASUREMENT")),
-                        "value": str(metric.get("value", "—")),
-                        "limit": str(metric.get("limit", "")),
-                        "passed": bool(metric.get("passed")) if metric.get("passed") is not None else False,
-                        "direction": str(metric.get("direction", "")),
-                        "signedValue": str(metric.get("signed_value", "")),
-                    }
-                    for metric in metrics or []
-                    if isinstance(metric, dict)
-                ]
-                if state in {"TRACK", "PASS", "FAIL"}:
-                    self._calibration_baseplate_text = "Baseplate detected"
-                elif state == "SETUP":
-                    self._calibration_baseplate_text = "Recipe setup required"
-                else:
-                    self._calibration_baseplate_text = "Baseplate not detected · searching"
-
-                if self._calibration_view_mode == "PROC" and getattr(out, "proc_bgr", None) is not None:
-                    display = out.proc_bgr
-                elif self._calibration_view_mode == "OVERLAY" and getattr(out, "overlay_bgr", None) is not None:
+                self._update_calibration_result(out)
+                if self._calibration_view_mode == "OVERLAY" and getattr(out, "overlay_bgr", None) is not None:
                     display = out.overlay_bgr
                 elif self._calibration_view_mode == "RAW" and getattr(out, "raw_bgr", None) is not None:
                     display = out.raw_bgr
-                self.calibrationChanged.emit()
             except Exception as exc:
-                self._calibration_result_code = "FAULT"
-                self._calibration_status = f"Calibration diagnostics failed: {exc}"
-                self._calibration_baseplate_text = "Detection unavailable"
-                self._calibration_metrics = []
-                self.calibrationChanged.emit()
-        self._frame_provider.set_bgr_frame(display)
-        self._image_version += 1
-        self.imageVersionChanged.emit()
+                self._set_calibration_processing_fault(exc)
+            self.calibrationChanged.emit()
+        self._publish_display_frame(display)
+
+    def _update_calibration_result(self, out: QCFrameOutput) -> None:
+        state = str(getattr(out, "state", "SEARCH") or "SEARCH").upper()
+        self._calibration_result_code = "TRACKING" if state == "TRACK" else state
+        self._calibration_status = str(getattr(out, "status_text", "") or "Live calibration diagnostics")
+        stab = getattr(out, "stab_info", None)
+        metrics = stab.get("inspection_metrics") if isinstance(stab, dict) else []
+        self._calibration_metrics = [
+            {
+                "label": str(metric.get("label", "MEASUREMENT")),
+                "value": str(metric.get("value", "—")),
+                "limit": str(metric.get("limit", "")),
+                "passed": bool(metric.get("passed")),
+                "direction": str(metric.get("direction", "")),
+                "signedValue": str(metric.get("signed_value", "")),
+            }
+            for metric in metrics or []
+            if isinstance(metric, dict)
+        ]
+        if self._has_fresh_baseplate_evidence(out):
+            self._calibration_baseplate_text = "Baseplate detected"
+        elif state == "SETUP":
+            self._calibration_baseplate_text = "Recipe setup required"
+        else:
+            self._calibration_baseplate_text = "Baseplate not detected · searching"
+
+    def _set_calibration_processing_fault(self, exc: Exception) -> None:
+        self._calibration_result_code = "FAULT"
+        self._calibration_status = f"Calibration diagnostics failed: {exc}"
+        self._calibration_baseplate_text = "Detection unavailable"
+        self._calibration_metrics = []
 
     def _process_frame(self) -> None:
         if not self._running or self._camera_worker is None:
@@ -1816,10 +2224,19 @@ class VistaController(QObject):
         self.inspectionChanged.emit()
 
     def _glass_present_from_out(self, out: Any) -> bool:
+        stab_info = getattr(out, "stab_info", None)
+        if isinstance(stab_info, dict) and "measurement_datum_valid" in stab_info:
+            return self._has_current_notch_evidence(out)
         state = str(getattr(out, "state", "") or "").upper()
         if state in {"TRACK", "PASS", "FAIL"}:
             return True
+        return self._has_current_notch_evidence(out)
+
+    def _has_current_notch_evidence(self, out: Any) -> bool:
+        """Use validated engine evidence; keep the old contract for old outputs."""
         stab_info = getattr(out, "stab_info", None)
+        if isinstance(stab_info, dict) and "measurement_datum_valid" in stab_info:
+            return bool(stab_info["measurement_datum_valid"])
         if not isinstance(stab_info, dict) or not bool(stab_info.get("glass_presence_confirmed")):
             return False
         try:
@@ -1829,6 +2246,32 @@ class VistaController(QObject):
             return 0 <= engine_frame - checked_frame <= cadence + 1
         except Exception:
             return False
+
+    @staticmethod
+    def _has_fresh_baseplate_evidence(out: Any) -> bool:
+        stab = getattr(out, "stab_info", None)
+        if isinstance(stab, dict) and "baseplate_fresh" in stab:
+            return bool(stab["baseplate_fresh"]) and not bool(stab.get("baseplate_held"))
+        debug = getattr(out, "detector_dbg", None)
+        if isinstance(debug, dict):
+            hysteresis = debug.get("baseplate_hysteresis") or {}
+            if bool(debug.get("held")) or bool(hysteresis.get("held")):
+                return False
+            if "fresh_candidate" in debug:
+                return bool(debug["fresh_candidate"])
+        # Older engines represented current plate evidence using their state.
+        return (
+            getattr(out, "center_rel", None) is not None
+            or str(getattr(out, "state", "") or "").upper() in {"TRACK", "PASS", "FAIL"}
+        )
+
+    def _has_missing_baseplate_evidence(self, out: Any, glass_present: bool) -> bool:
+        if str(getattr(out, "state", "") or "").upper() != "SEARCH" or not glass_present:
+            return False
+        stab = getattr(out, "stab_info", None)
+        if isinstance(stab, dict) and "measurement_datum_valid" in stab and not self._has_current_notch_evidence(out):
+            return False
+        return not self._has_fresh_baseplate_evidence(out)
 
     @staticmethod
     def _decision_field_color(
@@ -1868,9 +2311,15 @@ class VistaController(QObject):
 
     def _evidence_outcome(self, out: Any, glass_present: bool) -> Optional[str]:
         state = str(getattr(out, "state", "") or "").upper()
+        stab = getattr(out, "stab_info", None)
+        if isinstance(stab, dict) and "measurement_datum_valid" in stab:
+            if not self._has_current_notch_evidence(out):
+                return None
+            if state in {"PASS", "FAIL"} and not bool(stab.get("measurement_valid")):
+                return None
         if state in {"PASS", "FAIL"}:
-            return state
-        if state == "SEARCH" and glass_present:
+            return state if self._has_fresh_baseplate_evidence(out) else None
+        if self._has_missing_baseplate_evidence(out, glass_present):
             return "BASEPLATE"
         return None
 
@@ -1893,8 +2342,7 @@ class VistaController(QObject):
         return (min(99, percent) if outcome in {"PASS", "FAIL"} and not confirmed else percent, confirmed)
 
     def _update_baseplate_presence(self, out: Any, glass_present: bool) -> float:
-        state = str(getattr(out, "state", "") or "").upper()
-        if state != "SEARCH" or not glass_present or self._report_terminal_recorded:
+        if not self._has_missing_baseplate_evidence(out, glass_present) or self._report_terminal_recorded:
             self._baseplate_missing_since = None
             return 0.0
         now = time.monotonic()
@@ -1925,17 +2373,16 @@ class VistaController(QObject):
             return
         self._cycle_text = "INSPECTING CURRENT GLASS" if glass_present else "READY FOR NEXT GLASS"
 
-        if state in {"PASS", "FAIL"} and decision_confirmed:
+        if state in {"PASS", "FAIL"} and decision_confirmed and self._evidence_outcome(out, glass_present) == state:
             self._record_terminal_result(out, state)
         elif (
-            state == "SEARCH"
-            and glass_present
+            self._has_missing_baseplate_evidence(out, glass_present)
             and self._baseplate_missing_elapsed >= self._track_alarm_after_s
         ):
             self._record_baseplate_missing(out)
 
     def _record_terminal_result(self, out: Any, state: str) -> None:
-        if self._report_terminal_recorded:
+        if self._report_terminal_recorded or self._evidence_outcome(out, self._glass_present_from_out(out)) != state:
             return
         stab = getattr(out, "stab_info", None)
         metrics = stab.get("inspection_metrics") if isinstance(stab, dict) else []
@@ -1949,7 +2396,7 @@ class VistaController(QObject):
         self._commit_report(out, result=state, cause=cause, metrics=metrics or [])
 
     def _record_baseplate_missing(self, out: Any) -> None:
-        if self._report_terminal_recorded:
+        if self._report_terminal_recorded or not self._has_missing_baseplate_evidence(out, self._glass_present_from_out(out)):
             return
         self._commit_report(
             out,
@@ -2008,6 +2455,14 @@ class VistaController(QObject):
         self._confidence_percent = confidence
         stab = getattr(out, "stab_info", None)
         metrics = stab.get("inspection_metrics") if isinstance(stab, dict) else []
+        if isinstance(stab, dict) and "measurement_datum_valid" in stab and not (
+            self._has_current_notch_evidence(out)
+            and self._has_fresh_baseplate_evidence(out)
+            and bool(stab.get("measurement_valid"))
+        ):
+            metrics = []
+            if state in {"TRACK", "PASS", "FAIL"}:
+                state = "SEARCH"
         self._inspection_metrics = [
             {
                 "label": str(metric.get("label", "MEASUREMENT")),
@@ -2025,7 +2480,7 @@ class VistaController(QObject):
         self._delta_y = str(values.get("Y", {}).get("value", "—"))
         self._angle = str(values.get("ANGLE", {}).get("value", "—"))
 
-        if state == "SEARCH" and glass_present:
+        if state == "SEARCH" and self._has_missing_baseplate_evidence(out, glass_present):
             self._status_code = "BASEPLATE_MISSING" if self._baseplate_missing_elapsed >= self._track_alarm_after_s else "BASEPLATE_WARNING"
             self._status_text = (
                 "Fitted glass notch confirmed · baseplate not detected "
@@ -2054,6 +2509,32 @@ class VistaController(QObject):
 
     def _publish_live_telemetry(self, out: Any, confidence: int, glass_present: bool) -> None:
         try:
+            stab = getattr(out, "stab_info", None)
+            if isinstance(stab, dict) and "measurement_datum_valid" in stab and not (
+                self._has_current_notch_evidence(out)
+                and self._has_fresh_baseplate_evidence(out)
+                and bool(stab.get("measurement_valid"))
+            ):
+                missing = self._has_missing_baseplate_evidence(out, glass_present)
+                state = LiveInspectionState.SEARCHING
+                if missing:
+                    state = (
+                        LiveInspectionState.BASEPLATE_MISSING
+                        if self._baseplate_missing_elapsed >= self._track_alarm_after_s
+                        else LiveInspectionState.BASEPLATE_WARNING
+                    )
+                elif str(getattr(out, "state", "") or "").upper() == "SETUP":
+                    state = LiveInspectionState.SETUP_REQUIRED
+                self._plc_service.update_live_telemetry(InspectionTelemetry(
+                    state=state,
+                    state_text=str(getattr(out, "status_text", "") or ""),
+                    confidence_percent=confidence if missing else 0,
+                    baseplate_detected=(
+                        self._has_fresh_baseplate_evidence(out)
+                        if self._has_current_notch_evidence(out) else None
+                    ),
+                ))
+                return
             self._plc_service.update_live_telemetry(
                 build_live_telemetry(
                     out,

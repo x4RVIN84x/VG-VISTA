@@ -1,6 +1,8 @@
 # detector.py (FULL REWRITE)
 from __future__ import annotations
 
+from threading import local
+
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -504,18 +506,13 @@ _BASEPLATE_MAX_ANGLE_JUMP_DEG = 22.0
 _BASEPLATE_HOLD_BAD_FRAMES = 10
 _BASEPLATE_HOLD_MISSING_FRAMES = 14
 
-_BASEPLATE_TRACK = {
-    "valid": False,
-    "center_abs": None,
-    "angle": None,
-    "contour_abs": None,
-    "frame_i": 0,
-    "last_update_i": -10_000,
-    "bad_count": 0,
-    "missing_count": 0,
-    "last_roi": None,
-    "last_shape": None,
-}
+_BASEPLATE_STATE = local()
+
+
+def _baseplate_track() -> dict:
+    # Keep the legacy cache for callers on one thread without sharing image
+    # history between the operator's Process preview and Auto inspection.
+    return vars(_BASEPLATE_STATE).setdefault("track", {})
 
 
 def reset_baseplate_detection_hysteresis():
@@ -526,20 +523,7 @@ def reset_baseplate_detection_hysteresis():
     memory. Existing modules do not have to call it; the cache also self-resets
     when the ROI/image shape becomes incompatible.
     """
-    global _BASEPLATE_TRACK
-
-    _BASEPLATE_TRACK = {
-        "valid": False,
-        "center_abs": None,
-        "angle": None,
-        "contour_abs": None,
-        "frame_i": 0,
-        "last_update_i": -10_000,
-        "bad_count": 0,
-        "missing_count": 0,
-        "last_roi": None,
-        "last_shape": None,
-    }
+    vars(_BASEPLATE_STATE).clear()
 
 
 def _angle_diff_deg_local(a, b) -> float:
@@ -647,7 +631,7 @@ def _roi_contains_center_with_margin(roi_xywh_abs, center_abs, margin: float = 1
 
 
 def _baseplate_cache_compatible(roi_xywh_abs, image_shape) -> bool:
-    tr = _BASEPLATE_TRACK
+    tr = _baseplate_track()
 
     if not tr.get("valid"):
         return False
@@ -671,7 +655,7 @@ def _baseplate_cache_compatible(roi_xywh_abs, image_shape) -> bool:
 
 
 def _accept_baseplate_candidate(candidate, *, mode: str):
-    tr = _BASEPLATE_TRACK
+    tr = _baseplate_track()
 
     tr["valid"] = True
     tr["center_abs"] = tuple(map(float, candidate["center_abs"]))
@@ -686,7 +670,7 @@ def _accept_baseplate_candidate(candidate, *, mode: str):
 
 
 def _held_baseplate_result(roi_xywh_abs, *, return_debug: bool, reason: str):
-    tr = _BASEPLATE_TRACK
+    tr = _baseplate_track()
     center_rel = _center_rel_from_abs(tr.get("center_abs"), roi_xywh_abs)
     cnt_rel = _contour_rel_from_abs(tr.get("contour_abs"), roi_xywh_abs)
     angle = tr.get("angle")
@@ -718,7 +702,7 @@ def _stabilize_baseplate_candidate(candidate, roi_xywh_abs, image_shape, *, retu
       - if a new contour jumps wildly, hold last good baseplate briefly
       - otherwise blend center/angle to reduce visible flicker
     """
-    tr = _BASEPLATE_TRACK
+    tr = _baseplate_track()
     tr["frame_i"] = int(tr.get("frame_i", 0)) + 1
 
     if candidate is None:
@@ -857,6 +841,7 @@ def detect_baseplate(
     roi_xywh_abs: Optional[Tuple[int, int, int, int]] = None,
     padding: int = 150,
     return_debug: bool = False,
+    keep_process_images: bool = False,
     **kwargs,
 ):
     """
@@ -869,6 +854,48 @@ def detect_baseplate(
     The anti-flicker layer is intentionally inside detector.py so older recovered
     engine/calibration modules do not need to be rewritten again.
     """
+    candidate_mode = str(kwargs.pop("candidate_mode", "legacy"))
+    expected_size_px = kwargs.pop("expected_size_px", None)
+    expected_aspect = kwargs.pop("expected_aspect", None)
+    rectangular_tuning = kwargs.pop("rectangular_tuning", {})
+    if candidate_mode == "rectangular":
+        # This profile never relaxes shape checks, expands the search region, or
+        # supplies a previous part's plate when this frame has no valid object.
+        from baseplate_candidates import find_baseplate_candidates
+
+        reset_baseplate_detection_hysteresis()
+        candidates, candidate_debug = find_baseplate_candidates(
+            cropped_roi_bgr,
+            expected_size_px=expected_size_px,
+            expected_aspect=expected_aspect,
+            area_min_frac=max(0.003, float(kwargs.get("area_min_frac", 0.005))),
+            keep_images=keep_process_images,
+            **rectangular_tuning,
+        )
+        selected = candidates[0] if candidates else None
+        if len(candidates) > 1:
+            first, second = candidates[:2]
+            distance = np.linalg.norm(np.asarray(first["center"]) - second["center"])
+            if distance > 0.5 * min(first["rect"][1]) and first["score"] - second["score"] < 0.20:
+                selected = None
+                candidate_debug.update(ok=False, reason="ambiguous_baseplates")
+        result = (None, None, None) if selected is None else (
+            selected["center"], selected["angle"], selected["contour"]
+        )
+        debug = {
+            **candidate_debug,
+            "stage": "rectangular_candidate",
+            "fresh_candidate": selected is not None,
+            "held": False,
+            "candidate_mode": candidate_mode,
+            "baseplate_hysteresis": {"held": False, "mode": "fresh_only"},
+        }
+        if selected is not None:
+            debug.update(rect=selected["rect"], candidate_metrics=selected["metrics"])
+        return (*result, debug) if return_debug else result
+    if candidate_mode != "legacy":
+        raise ValueError(f"Unknown baseplate candidate mode: {candidate_mode}")
+
     # Normalize ROI for stable absolute-coordinate cache.
     roi_abs = None
     if roi_xywh_abs is not None:
@@ -952,6 +979,11 @@ def detect_baseplate(
     if return_debug:
         if stable_dbg is None:
             stable_dbg = fail_debug or {"stage": "fail", "ok": False, "reason": "not_found"}
+        elif keep_process_images and "dbg" not in stable_dbg:
+            stable_dbg["current_debug"] = candidate["dbg"] if candidate is not None else fail_debug
+        held = bool((stable_dbg.get("baseplate_hysteresis") or {}).get("held", False))
+        stable_dbg["held"] = held
+        stable_dbg["fresh_candidate"] = candidate is not None and not held
         return center_rel, angle, contour_rel, stable_dbg
 
     return center_rel, angle, contour_rel
@@ -972,6 +1004,7 @@ def detect_inner_border_lines_edges_local(
     band_bottom_frac: float = 0.25,
     sample_stride: int = 1,
     blur_ksize: int = 5,
+    keep_process_images: bool = False,
 ):
     if image_bgr is None or image_bgr.size == 0:
         return {"ok": False, "reason": "empty_image"}
@@ -1010,17 +1043,24 @@ def detect_inner_border_lines_edges_local(
     pts_bottom = band_points(bottom_band, 0, h - bh)
 
     counts = {"left": int(len(pts_left)), "right": int(len(pts_right)), "bottom": int(len(pts_bottom))}
+    process_debug = {}
+    if keep_process_images:
+        bands = np.zeros_like(edges)
+        bands[:, :bw] = left_band
+        bands[:, w - bw:] = right_band
+        bands[h - bh:, :] = bottom_band
+        process_debug["dbg"] = {"edges": edges, "band_edges": bands}
 
     for k2, n in counts.items():
         if n < int(min_points):
-            return {"ok": False, "reason": f"not_enough_points_{k2}", "counts": counts, "roi_used": (x, y, w, h)}
+            return {"ok": False, "reason": f"not_enough_points_{k2}", "counts": counts, "roi_used": (x, y, w, h), **process_debug}
 
     line_left = _fit_line(pts_left)
     line_right = _fit_line(pts_right)
     line_bottom = _fit_line(pts_bottom)
 
     if line_left is None or line_right is None or line_bottom is None:
-        return {"ok": False, "reason": "fit_failed", "counts": counts, "roi_used": (x, y, w, h)}
+        return {"ok": False, "reason": "fit_failed", "counts": counts, "roi_used": (x, y, w, h), **process_debug}
 
     lines_abs = {
         "left": _shift_line(line_left, x, y),
@@ -1042,6 +1082,7 @@ def detect_inner_border_lines_edges_local(
         "roi_used": (x, y, w, h),
         "counts": counts,
         "lines": lines_abs,
+        **process_debug,
         "points_used_abs": {"left": pts_left_abs, "right": pts_right_abs, "bottom": pts_bottom_abs},
         "hull_abs": hull_abs,
     }
@@ -1442,6 +1483,9 @@ def detect_notch_dark_region_frame_local(
     open_ksize: int = 7,
     threshold_bias: float = 0.0,
     min_dark_run_px: int = 10,
+    segmentation_mode: str = "dark_region",
+    frit_threshold_bias: float = 0.0,
+    frit_close_ksize: int = 0,
 ):
     """
     Primary notch geometry detector.
@@ -1464,13 +1508,35 @@ def detect_notch_dark_region_frame_local(
     x, y, w, h = _clamp_roi_abs(image_bgr, roi_xywh_abs)
     crop = image_bgr[y:y + h, x:x + w]
 
-    gray0, blur, mask_raw, mask_clean, otsu_t = _prep_dark_region_mask(
-        crop,
-        blur_ksize=blur_ksize,
-        close_ksize=close_ksize,
-        open_ksize=open_ksize,
-        threshold_bias=threshold_bias,
-    )
+    segmentation_mode = str(segmentation_mode)
+    frit_debug = None
+    if segmentation_mode == "frit_envelope":
+        from notch_frit import segment_frit_envelope
+
+        mask_clean, frit_debug = segment_frit_envelope(
+            crop, feature_ksize=max(15, blur_ksize), threshold_bias=frit_threshold_bias,
+            close_ksize=frit_close_ksize,
+        )
+        gray0 = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        blur = frit_debug["blackhat"]
+        mask_raw = frit_debug["dots"]
+        otsu_t = frit_debug["threshold"]
+        if mask_clean is None:
+            return {
+                "ok": False, "reason": frit_debug["reason"],
+                "method": "frit_envelope", "roi_used": (x, y, w, h),
+                "dbg": {"gray0": gray0, "blur": blur, "mask_raw": mask_raw},
+            }
+    elif segmentation_mode == "dark_region":
+        gray0, blur, mask_raw, mask_clean, otsu_t = _prep_dark_region_mask(
+            crop,
+            blur_ksize=blur_ksize,
+            close_ksize=close_ksize,
+            open_ksize=open_ksize,
+            threshold_bias=threshold_bias,
+        )
+    else:
+        return {"ok": False, "reason": "unknown_notch_segmentation_mode"}
 
     comp_mask, comp_dbg = _select_dark_region_component(mask_clean)
     if comp_mask is None:
@@ -1495,6 +1561,15 @@ def detect_notch_dark_region_frame_local(
         }
 
     model, frame_dbg = _build_notch_frame_from_boundary(boundary_local, w, h)
+    if model is not None and segmentation_mode == "frit_envelope":
+        # A cropped side/floor must never turn into a manufactured datum.
+        from notch_frit import validate_frit_geometry
+
+        validation = validate_frit_geometry(boundary_local, model, frame_dbg, w, h)
+        frame_dbg["validation"] = validation
+        if not validation["ok"]:
+            model = None
+            frame_dbg["reason"] = validation["reason"]
     if model is None:
         return {
             "ok": False,
@@ -1527,6 +1602,7 @@ def detect_notch_dark_region_frame_local(
 
     frame_abs = {
         **frame_local,
+        "segmentation_mode": segmentation_mode,
         "left_line": _shift_line(frame_local["left_line"], x, y),
         "right_line": _shift_line(frame_local["right_line"], x, y),
         "bottom_line": _shift_line(frame_local["bottom_line"], x, y),
@@ -1556,6 +1632,7 @@ def detect_notch_dark_region_frame_local(
         "ok": True,
         "reason": "ok",
         "method": "dark_region_contour",
+        "segmentation_mode": segmentation_mode,
         "roi_used": (x, y, w, h),
         "anchors": anchors_abs,
         "notch_frame": frame_abs,
@@ -1580,6 +1657,9 @@ def detect_notch_dark_region_frame_local(
         "frame_debug": {k: v for k, v in frame_dbg.items() if k != "points_local"},
         "counts": frame_dbg.get("counts", {}),
         "threshold": {"otsu": float(otsu_t), "bias": float(threshold_bias)},
+        "frit_debug": None if frit_debug is None else {
+            key: value for key, value in frit_debug.items() if not isinstance(value, np.ndarray)
+        },
         "dbg": {"gray0": gray0, "blur": blur, "mask_raw": mask_raw, "mask_clean": mask_clean, "component_mask": comp_mask},
     }
 

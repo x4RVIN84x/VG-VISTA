@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import cv2
 
+from hmi_app.core.models import Recipe
 from hmi_app.core.recipe_manager import RecipeManager
 from hmi_app.vista_recipe_creation import RecipeCreationService
 
@@ -46,6 +47,22 @@ class RecipeLifecycleService:
         self._recipe_manager = recipe_manager
         self._data_directory = Path(data_directory)
 
+    def save_processing(self, recipe: Recipe, changes: Mapping[str, float]) -> dict[str, Any]:
+        """Merge only tuning keys into the on-disk config, leaving geometry and limits intact."""
+
+        root = Path(self._recipe_manager.recipes_root).resolve()
+        directory = Path(recipe.recipe_dir).resolve()
+        config_path = Path(recipe.config_path).resolve()
+        if directory.parent != root or directory not in config_path.parents or config_path.name != "golden_config.json":
+            raise ValueError("Processing settings must be saved inside the selected recipe")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("Recipe configuration must be a JSON object")
+        config.update(changes)
+        self._backup_config(recipe.name, config_path)
+        self._atomic_write(config_path, self._json_bytes(config))
+        return config
+
     def capture_golden(self, recipe_name: Any, frame: Any, output: Any, source_config: Mapping[str, Any]) -> RecipeLifecycleResult:
         """Save a reviewed live frame and its measured reference geometry."""
 
@@ -61,6 +78,10 @@ class RecipeLifecycleService:
         roi = getattr(output, "roi_live", None)
         if not isinstance(stab, Mapping) or roi is None:
             return self._failure(name, "Golden capture needs live stabilizer geometry", "Wait for fitted notch lines to settle and try again")
+        if not bool(stab.get("baseplate_fresh")) or bool(stab.get("baseplate_held")):
+            return self._failure(name, "Golden capture needs a fresh baseplate reading", "A retained detection cannot be saved as a golden reference")
+        if not bool(stab.get("measurement_datum_valid")):
+            return self._failure(name, "Golden capture needs a valid current notch datum", "Fit the visible notch boundaries before capturing")
         notch_frame = self._notch_frame(stab)
         if notch_frame is None:
             return self._failure(name, "Golden capture needs fitted notch lines", "Wait until the fitted notch lines are visible before capturing")
@@ -111,6 +132,14 @@ class RecipeLifecycleService:
         }
         config["expected_center"] = [float(center_rel[0]), float(center_rel[1])]
         config["expected_angle"] = float(getattr(output, "angle"))
+        if all(key in notch_frame for key in ("left_line", "right_line", "bottom_line")):
+            config["inner_border_lines"] = {
+                name: [float(value) for value in notch_frame[key]]
+                for name, key in (
+                    ("left", "left_line"), ("right", "right_line"),
+                    ("bottom", "bottom_line"),
+                )
+            }
         config["baseplate_roi"] = [int(round(value)) for value in roi]
         config["roi"] = list(config["baseplate_roi"])
         config.setdefault("registration_roi", list(config["baseplate_roi"]))
@@ -269,13 +298,13 @@ class RecipeLifecycleService:
 
     @staticmethod
     def _notch_frame(stab: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-        for key in ("notch_frame", "notch_frame_runtime", "current_notch_frame", "current_bottom_frame"):
+        for key in ("current_notch_frame", "notch_frame", "notch_frame_runtime", "current_bottom_frame"):
             candidate = stab.get(key)
             if isinstance(candidate, Mapping) and all(key in candidate for key in ("origin", "x_axis", "y_axis")):
                 return candidate
         for debug_key in ("current_dark_debug", "solid_edge_debug", "current_lines_debug", "legacy_lines_debug"):
             debug = stab.get(debug_key)
-            if isinstance(debug, Mapping):
+            if isinstance(debug, Mapping) and bool(debug.get("ok")):
                 nested = RecipeLifecycleService._notch_frame(debug)
                 if nested is not None:
                     return nested

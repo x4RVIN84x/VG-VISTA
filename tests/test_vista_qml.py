@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tempfile
+from time import monotonic, sleep
 import unittest
 from unittest import mock
 
@@ -18,9 +19,10 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtTest import QTest
 
 from hmi_app.vista_app import StartupState, _load_bundled_fonts, _windowed_override
 from hmi_app.vista_backend import VistaController
@@ -44,10 +46,9 @@ class VistaQmlSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as data_directory:
             original_data_directory = os.environ.get("VG_VISTA_DATA_DIR")
             os.environ["VG_VISTA_DATA_DIR"] = data_directory
-            controller = VistaController(REPOSITORY_ROOT)
-            # Keep this a UI smoke test: stop services before processEvents()
-            # can execute the deferred real-camera warm-up.
-            controller.shutdown()
+            # Keep the hardware closed while exercising the real preview worker.
+            with mock.patch.object(VistaController, "_warm_camera"):
+                controller = VistaController(REPOSITORY_ROOT)
             startup = StartupState(windowed=False)
             startup.set_stage(0.92, "Rendering operator interface")
             engine = QQmlApplicationEngine()
@@ -69,6 +70,37 @@ class VistaQmlSmokeTests(unittest.TestCase):
                 startup.finish()
                 self.app.processEvents()
                 self.assertTrue(splash.property("complete"))
+                root.setProperty("currentPage", 1)
+                calibration = root.findChild(QObject, "calibrationPage")
+                self.assertIsNotNone(calibration)
+                self.assertEqual(controller.calibrationViewMode, "OVERLAY")
+                calibration.setProperty("workflowMode", 1)
+                controller.openCalibrationRecipe("Samand_FieldTest")
+                controller.setCalibrationViewMode("PROC")
+                controller.setCalibrationProcessingSource("GOLDEN")
+                controller._publish_standby_preview()
+                deadline = monotonic() + 5
+                while controller._processing_job is not None and monotonic() < deadline:
+                    self.app.processEvents()
+                    sleep(0.005)
+                self.app.processEvents()
+                picker = calibration.findChild(QObject, "calibrationProcessStagePicker")
+                self.assertGreater(picker.property("count"), 4)
+                self.assertTrue(controller.calibrationProcessing["stageReady"])
+
+                # Repeater delegates belong to the visual tree, not the QObject tree.
+                items = [root.contentItem()]
+                while items:
+                    item = items.pop()
+                    if item.objectName() == "processingSlider_rectangular_canny_low":
+                        break
+                    items.extend(item.childItems())
+                else:
+                    self.fail("The rectangle edge threshold slider was not created")
+                item.forceActiveFocus()
+                QTest.keyClick(root, Qt.Key.Key_Right)
+                self.assertEqual(controller.calibrationProcessing["draft"], {"rectangular_canny_low": 36})
+                self.assertEqual(controller.calibrationProcessing["stage"], "base_edges")
             finally:
                 for root_object in engine.rootObjects():
                     root_object.setProperty("visible", False)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import local
 from typing import Any, Dict, Optional
 
 import cv2
@@ -582,13 +583,11 @@ class ContourHysteresis:
         return self._last_M.copy(), self._last_info
 
 
-_DEFAULT_TOP_ANCHOR_HYSTERESIS = TopAnchorHysteresis()
-_DEFAULT_CONTOUR_HYSTERESIS = ContourHysteresis()
+_DEFAULT_HYSTERESIS = local()
 
 
 def reset_default_contour_hysteresis():
-    _DEFAULT_TOP_ANCHOR_HYSTERESIS.reset()
-    _DEFAULT_CONTOUR_HYSTERESIS.reset()
+    vars(_DEFAULT_HYSTERESIS).clear()
 
 
 # ----------------------------
@@ -655,6 +654,9 @@ def _detect_dark_notch(
     close_ksize=11,
     open_ksize=7,
     threshold_bias=1.0,
+    segmentation_mode="dark_region",
+    frit_threshold_bias=0.0,
+    frit_close_ksize=0,
 ):
     return detector.detect_notch_dark_region_frame_local(
         image,
@@ -663,6 +665,9 @@ def _detect_dark_notch(
         close_ksize=_odd_int(close_ksize, minimum=1),
         open_ksize=_odd_int(open_ksize, minimum=1),
         threshold_bias=float(threshold_bias),
+        segmentation_mode=str(segmentation_mode),
+        frit_threshold_bias=frit_threshold_bias,
+        frit_close_ksize=frit_close_ksize,
     )
 
 
@@ -879,6 +884,10 @@ def stabilize_rois_using_saved_inner_border_lines(
     notch_threshold_bias: float = 1.0,
     notch_bottom_band_frac: float = 0.35,
     notch_side_band_frac: float = 0.35,
+    notch_segmentation_mode: str = "dark_region",
+    frit_threshold_bias: float = 0.0,
+    frit_close_ksize: int = 0,
+    keep_process_images: bool = False,
 
     contour_hysteresis: Optional[ContourHysteresis] = None,
     hysteresis_enabled: bool = True,
@@ -917,6 +926,7 @@ def stabilize_rois_using_saved_inner_border_lines(
     notch_close_ksize = _odd_int(notch_close_ksize, minimum=1)
     notch_open_ksize = _odd_int(notch_open_ksize, minimum=1)
     notch_threshold_bias = float(notch_threshold_bias)
+    notch_segmentation_mode = str(notch_segmentation_mode).strip().lower()
 
     notch_bottom_band_frac = _clip_float(notch_bottom_band_frac, 0.05, 0.80, 0.35)
     notch_side_band_frac = _clip_float(notch_side_band_frac, 0.05, 0.80, 0.35)
@@ -928,6 +938,7 @@ def stabilize_rois_using_saved_inner_border_lines(
         "notch_close_ksize": int(notch_close_ksize),
         "notch_open_ksize": int(notch_open_ksize),
         "notch_threshold_bias": float(notch_threshold_bias),
+        "notch_segmentation_mode": notch_segmentation_mode,
         "notch_bottom_band_frac": float(notch_bottom_band_frac),
         "notch_side_band_frac": float(notch_side_band_frac),
         "legacy_band_bottom_frac_used": float(notch_bottom_band_frac),
@@ -956,6 +967,9 @@ def stabilize_rois_using_saved_inner_border_lines(
             close_ksize=notch_close_ksize,
             open_ksize=notch_open_ksize,
             threshold_bias=notch_threshold_bias,
+            segmentation_mode=notch_segmentation_mode,
+            frit_threshold_bias=frit_threshold_bias,
+            frit_close_ksize=frit_close_ksize,
         )
 
         current_dark = _detect_dark_notch(
@@ -965,6 +979,9 @@ def stabilize_rois_using_saved_inner_border_lines(
             close_ksize=notch_close_ksize,
             open_ksize=notch_open_ksize,
             threshold_bias=notch_threshold_bias,
+            segmentation_mode=notch_segmentation_mode,
+            frit_threshold_bias=frit_threshold_bias,
+            frit_close_ksize=frit_close_ksize,
         )
 
         if isinstance(golden_dark, dict):
@@ -1010,10 +1027,14 @@ def stabilize_rois_using_saved_inner_border_lines(
     }
 
     if moved is None:
-        if not bool(prefer_solid_edge):
+        if not bool(prefer_solid_edge) or notch_segmentation_mode == "frit_envelope":
             return None, {
                 "ok": False,
-                "reason": "dark_region_failed_and_solid_edge_fallback_disabled",
+                "reason": (
+                    "frit_envelope_failed_and_legacy_fallback_disabled"
+                    if notch_segmentation_mode == "frit_envelope"
+                    else "dark_region_failed_and_solid_edge_fallback_disabled"
+                ),
                 "registration_roi_golden": reg_g,
                 "search_roi_current": reg_search,
                 "golden_dark_debug": golden_dark,
@@ -1041,6 +1062,7 @@ def stabilize_rois_using_saved_inner_border_lines(
             band_side_frac=float(notch_side_band_frac),
             band_bottom_frac=float(notch_bottom_band_frac),
             sample_stride=1,
+            keep_process_images=keep_process_images,
         )
 
         if isinstance(legacy_info, dict):
@@ -1079,7 +1101,9 @@ def stabilize_rois_using_saved_inner_border_lines(
         anchors_g = _overlay_safe_anchors(legacy_anchors_g)
         anchors_c = _overlay_safe_anchors(legacy_anchors_c)
 
-        (stable_left_top, stable_right_top), top_anchor_hyst_info = _DEFAULT_TOP_ANCHOR_HYSTERESIS.update(
+        if not hasattr(_DEFAULT_HYSTERESIS, "top"):
+            _DEFAULT_HYSTERESIS.top = TopAnchorHysteresis()
+        (stable_left_top, stable_right_top), top_anchor_hyst_info = _DEFAULT_HYSTERESIS.top.update(
             anchors_c["left_top"],
             anchors_c["right_top"],
         )
@@ -1106,7 +1130,9 @@ def stabilize_rois_using_saved_inner_border_lines(
                 "notch_param_debug": param_debug,
             }
 
-        hyst = contour_hysteresis if contour_hysteresis is not None else _DEFAULT_CONTOUR_HYSTERESIS
+        if not hasattr(_DEFAULT_HYSTERESIS, "contour"):
+            _DEFAULT_HYSTERESIS.contour = ContourHysteresis()
+        hyst = contour_hysteresis if contour_hysteresis is not None else _DEFAULT_HYSTERESIS.contour
         hyst.enabled = bool(hysteresis_enabled)
 
         M_stable, hysteresis_info = hyst.update(

@@ -5,6 +5,7 @@ import "../components" as Components
 
 Item {
     id: page
+    objectName: "calibrationPage"
 
     property var theme
     property int workflowMode: 0
@@ -17,6 +18,14 @@ Item {
     readonly property var preview: vista ? vista.calibrationTolerancePreview : ({})
     readonly property var liveMetrics: vista ? vista.calibrationMetrics : []
     readonly property string liveCode: vista ? vista.calibrationResultCode : "SEARCH"
+    readonly property bool processing: !!vista && vista.calibrationViewMode === "PROC"
+    readonly property var processState: vista ? vista.calibrationProcessing : ({})
+    readonly property var processStages: vista ? vista.calibrationProcessingStages : []
+    readonly property var processControls: vista ? vista.calibrationProcessingControls : []
+    readonly property bool processDirty: Object.keys(processState.draft || {}).length > 0
+    readonly property bool processUsesSample: processState.source === "FROZEN" || processState.source === "GOLDEN"
+    readonly property string processSourceLabel: processState.source === "GOLDEN" ? trText("GOLDEN IMAGE")
+                                                       : processState.source === "FROZEN" ? trText("FROZEN FRAME") : trText("LIVE")
 
     function trText(source) {
         return interfaceLanguage === "fa" && i18n ? i18n.tr(source) : source
@@ -147,6 +156,104 @@ Item {
         }
     }
 
+    component ProcessingSlider: ColumnLayout {
+        id: parameter
+        required property var spec
+        readonly property real adjusted: page.processState.draft && page.processState.draft[spec.key] !== undefined
+                                         ? page.processState.draft[spec.key] : spec.saved
+        readonly property bool lowThreshold: spec.key.endsWith("canny_low")
+        readonly property bool highThreshold: spec.key.endsWith("canny_high")
+        readonly property string companionKey: lowThreshold ? spec.key.replace("canny_low", "canny_high")
+                                                        : spec.key.replace("canny_high", "canny_low")
+        readonly property real companion: page.processState.draft && page.processState.draft[companionKey] !== undefined
+                                          ? page.processState.draft[companionKey] : spec.companionSaved
+        spacing: 2
+
+        RowLayout {
+            Layout.fillWidth: true
+            Text {
+                Layout.fillWidth: true
+                text: page.trText(parameter.spec.title)
+                color: theme.textPrimary
+                font.family: theme.fontFamily
+                font.pixelSize: theme.bodyFontSize
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                text: parameter.displayValue(parameter.adjusted)
+                color: theme.accentHover
+                font.family: theme.numericFontFamily
+                font.pixelSize: theme.bodyFontSize
+                font.weight: Font.Bold
+            }
+        }
+
+        function displayValue(value) {
+            if (spec.key === "frit_close_ksize" && value === 0)
+                return page.trText("Auto")
+            return Number(value).toLocaleString(Qt.locale(), 'f', spec.step < 1 ? 2 : 0)
+                   + (spec.unit ? " " + page.trText(spec.unit) : "")
+        }
+
+        Slider {
+            id: slider
+            objectName: "processingSlider_" + parameter.spec.key
+            Layout.fillWidth: true
+            Layout.preferredHeight: 34
+            from: parameter.highThreshold ? Math.min(parameter.adjusted, Math.max(parameter.spec.min, parameter.companion + 1)) : parameter.spec.min
+            to: parameter.lowThreshold ? Math.max(parameter.adjusted, Math.min(parameter.spec.max, parameter.companion - 1)) : parameter.spec.max
+            stepSize: parameter.spec.key === "frit_close_ksize" ? 2 : parameter.spec.step
+            snapMode: Slider.SnapAlways
+            value: parameter.adjusted
+            hoverEnabled: true
+            Accessible.name: page.trText(parameter.spec.title)
+            Accessible.description: page.trText(parameter.spec.guide)
+            onMoved: vista.setCalibrationProcessingValue(parameter.spec.key, value)
+
+            background: Rectangle {
+                x: slider.leftPadding
+                y: slider.topPadding + (slider.availableHeight - height) / 2
+                width: slider.availableWidth
+                height: 5
+                radius: 2
+                color: theme.borderStrong
+                Rectangle {
+                    x: slider.mirrored ? slider.visualPosition * parent.width : 0
+                    width: slider.position * parent.width
+                    height: parent.height
+                    radius: parent.radius
+                    color: theme.accent
+                }
+            }
+            handle: Rectangle {
+                x: slider.leftPadding + slider.visualPosition * (slider.availableWidth - width)
+                y: slider.topPadding + (slider.availableHeight - height) / 2
+                implicitWidth: 17
+                implicitHeight: 17
+                radius: 9
+                color: slider.pressed ? theme.accentHover : theme.textPrimary
+                border.width: slider.activeFocus ? 3 : 1
+                border.color: slider.activeFocus ? theme.focusRing : theme.accent
+            }
+        }
+        Text {
+            visible: parameter.adjusted !== parameter.spec.saved
+            text: page.trText("Saved value") + ": " + parameter.displayValue(parameter.spec.saved)
+            color: theme.accentHover
+            font.family: theme.fontFamily
+            font.pixelSize: theme.labelFontSize
+        }
+        Text {
+            Layout.fillWidth: true
+            text: page.trText(parameter.spec.guide)
+            color: theme.textSecondary
+            font.family: theme.fontFamily
+            font.pixelSize: theme.labelFontSize
+            wrapMode: Text.WordWrap
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: theme.pageMargin
@@ -167,28 +274,43 @@ Item {
                     font.pixelSize: theme.pageTitleFontSize
                 }
                 Text {
+                    Layout.fillWidth: true
                     text: page.trText("Live inspection diagnostics, golden reference setup, and recipe management")
                     color: theme.textSecondary
                     font.family: theme.fontFamily
                     font.pixelSize: theme.bodyFontSize
+                    elide: Text.ElideRight
                 }
             }
 
-            Rectangle {
-                implicitWidth: 184
-                implicitHeight: 36
-                radius: theme.radiusSmall
-                color: Qt.rgba(page.resultColor(page.liveCode).r, page.resultColor(page.liveCode).g, page.resultColor(page.liveCode).b, 0.13)
-                border.width: 1
-                border.color: page.resultColor(page.liveCode)
-                Text {
-                    anchors.centerIn: parent
-                    text: page.trText("LIVE DIAGNOSTICS")
-                    color: page.resultColor(page.liveCode)
-                    font.family: theme.displayFontFamily
-                    font.pixelSize: theme.labelFontSize
-                    font.weight: Font.Bold
-                    font.letterSpacing: theme.rightToLeft ? 0 : 0.8
+            RowLayout {
+                spacing: theme.space2
+                Repeater {
+                    model: ["OVERLAY", "PROC", "RAW"]
+                    delegate: Button {
+                        required property string modelData
+                        readonly property bool selected: vista && vista.calibrationViewMode === modelData
+                        objectName: "calibrationView_" + modelData
+                        implicitWidth: 88
+                        implicitHeight: 36
+                        text: page.trText(modelData === "PROC" ? "PROCESS" : modelData)
+                        onClicked: vista.setCalibrationViewMode(modelData)
+                        contentItem: Text {
+                            text: parent.text
+                            color: parent.selected ? theme.textOnAccent : theme.textSecondary
+                            font.family: theme.displayFontFamily
+                            font.pixelSize: theme.labelFontSize
+                            font.weight: Font.DemiBold
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            radius: theme.radiusSmall
+                            color: parent.selected ? theme.accent : theme.inputSurface
+                            border.width: parent.activeFocus ? 2 : 1
+                            border.color: parent.activeFocus ? theme.focusRing : parent.selected ? theme.accentHover : theme.border
+                        }
+                    }
                 }
             }
         }
@@ -217,17 +339,22 @@ Item {
                         spacing: theme.space4
 
                         Rectangle {
-                            Layout.preferredWidth: 184
+                            Layout.preferredWidth: 174
                             Layout.fillHeight: true
                             radius: theme.radiusSmall
                             color: Qt.rgba(page.resultColor(page.liveCode).r, page.resultColor(page.liveCode).g, page.resultColor(page.liveCode).b, 0.12)
                             Text {
-                                anchors.centerIn: parent
+                                anchors.fill: parent
+                                anchors.margins: theme.space2
                                 text: page.resultLabel(page.liveCode)
                                 color: page.resultColor(page.liveCode)
                                 font.family: theme.displayFontFamily
                                 font.pixelSize: 28
                                 font.weight: Font.Bold
+                                fontSizeMode: Text.HorizontalFit
+                                minimumPixelSize: 14
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
                             }
                         }
 
@@ -235,11 +362,13 @@ Item {
                             Layout.fillWidth: true
                             spacing: 3
                             Text {
+                                Layout.fillWidth: true
                                 text: page.trText("INSPECTION RESULT") + " · " + (vista ? vista.calibrationRecipe : "—")
                                 color: theme.textMuted
                                 font.family: theme.displayFontFamily
                                 font.pixelSize: theme.labelFontSize
                                 font.weight: Font.DemiBold
+                                elide: Text.ElideRight
                             }
                             Text {
                                 Layout.fillWidth: true
@@ -260,37 +389,62 @@ Item {
                             }
                         }
 
-                        RowLayout {
-                            spacing: theme.space2
-                            Repeater {
-                                model: [
-                                    { "key": "OVERLAY", "label": page.trText("OVERLAY") },
-                                    { "key": "PROC", "label": page.trText("PROCESS") },
-                                    { "key": "RAW", "label": page.trText("RAW") }
-                                ]
-                                delegate: Button {
-                                    required property var modelData
-                                    implicitWidth: 82
-                                    implicitHeight: 36
-                                    text: modelData.label
-                                    onClicked: vista.setCalibrationViewMode(modelData.key)
-                                    contentItem: Text {
-                                        text: parent.text
-                                        color: vista.calibrationViewMode === modelData.key ? theme.textOnAccent : theme.textSecondary
-                                        font.family: theme.displayFontFamily
-                                        font.pixelSize: 10
-                                        font.weight: Font.DemiBold
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
-                                    background: Rectangle {
-                                        radius: theme.radiusSmall
-                                        color: vista.calibrationViewMode === modelData.key ? theme.accent : theme.inputSurface
-                                        border.width: 1
-                                        border.color: vista.calibrationViewMode === modelData.key ? theme.accentHover : theme.border
-                                    }
-                                }
-                            }
+                    }
+                }
+
+                ColumnLayout {
+                    visible: page.processing
+                    Layout.fillWidth: true
+                    spacing: theme.space2
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: theme.space2
+                        RecipePicker {
+                            id: processPicker
+                            objectName: "calibrationProcessStagePicker"
+                            Layout.fillWidth: true
+                            Accessible.name: page.trText("Processing stage")
+                            model: page.processStages.map(stage => page.trText(stage.title))
+                            currentIndex: page.processStages.findIndex(stage => stage.key === page.processState.stage)
+                            onActivated: function(index) { vista.setCalibrationProcessingStage(page.processStages[index].key) }
+                        }
+                        Components.VistaButton {
+                            theme: page.theme
+                            implicitWidth: 88
+                            text: page.trText(page.processUsesSample ? "Go live" : "Freeze")
+                            outlined: true
+                            enabled: page.processUsesSample || (vista && vista.cameraReady && page.processStages.length > 0)
+                            onClicked: vista.setCalibrationProcessingSource(page.processUsesSample ? "LIVE" : "FROZEN")
+                        }
+                        Components.VistaButton {
+                            theme: page.theme
+                            implicitWidth: 98
+                            text: page.trText("Use golden")
+                            outlined: true
+                            enabled: vista && vista.calibrationProcessingRecipe.hasGolden && page.processState.source !== "GOLDEN"
+                            onClicked: vista.setCalibrationProcessingSource("GOLDEN")
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: theme.space2
+                        Text {
+                            Layout.fillWidth: true
+                            text: processPicker.currentIndex >= 0
+                                  ? page.trText(page.processStages[processPicker.currentIndex].guide) : ""
+                            color: theme.textSecondary
+                            font.family: theme.fontFamily
+                            font.pixelSize: theme.labelFontSize
+                            wrapMode: Text.WordWrap
+                        }
+                        Components.VistaButton {
+                            theme: page.theme
+                            visible: page.processUsesSample && page.processDirty
+                            implicitWidth: 142
+                            text: page.trText(page.processState.showSaved ? "Show adjustments" : "Compare saved")
+                            outlined: true
+                            onClicked: vista.showSavedCalibrationProcessing(!page.processState.showSaved)
                         }
                     }
                 }
@@ -299,7 +453,7 @@ Item {
                     id: feedPanel
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Layout.minimumHeight: 390
+                    Layout.minimumHeight: page.processing ? 200 : 390
                     color: "#05080C"
                     radius: theme.radiusLarge
                     border.width: 1
@@ -307,12 +461,14 @@ Item {
                     clip: true
 
                     Image {
+                        objectName: "calibrationPreviewImage"
                         anchors.fill: parent
                         anchors.margins: 1
+                        visible: !page.processing || !!page.processState.stageReady
                         source: vista ? "image://inspection/live?version=" + vista.imageVersion : ""
                         cache: false
                         fillMode: Image.PreserveAspectFit
-                        smooth: true
+                        smooth: !page.processing
                         asynchronous: false
                     }
 
@@ -329,7 +485,10 @@ Item {
                         Text {
                             id: feedTag
                             anchors.centerIn: parent
-                            text: (vista && vista.cameraReady ? page.trText("LIVE") : page.trText("CAMERA STANDBY")) + " · " + page.trText(vista ? vista.calibrationViewMode : "OVERLAY")
+                            text: page.processing
+                                  ? (page.processUsesSample || (vista && vista.cameraReady) ? page.processSourceLabel : page.trText("CAMERA STANDBY"))
+                                    + " · " + page.trText(page.processDirty && !page.processState.showSaved ? "ADJUSTED SETTINGS" : "SAVED SETTINGS")
+                                  : (vista && vista.cameraReady ? page.trText("LIVE") : page.trText("CAMERA STANDBY")) + " · " + page.trText(vista ? vista.calibrationViewMode : "OVERLAY")
                             color: vista && vista.cameraReady ? theme.accentHover : theme.textMuted
                             font.family: theme.displayFontFamily
                             font.pixelSize: 11
@@ -338,7 +497,7 @@ Item {
                     }
 
                     Rectangle {
-                        visible: !(vista && vista.cameraReady)
+                        visible: !(vista && vista.cameraReady) && !(page.processing && page.processUsesSample)
                         anchors.centerIn: parent
                         width: Math.min(390, parent.width - 48)
                         height: 132
@@ -367,6 +526,32 @@ Item {
                             }
                         }
                     }
+                    Text {
+                        visible: page.processing && !page.processState.stageReady && (page.processUsesSample || (vista && vista.cameraReady))
+                        anchors.centerIn: parent
+                        width: parent.width - theme.space8
+                        text: page.trText(!page.processStages.length ? "Select a recipe to view its processing stages."
+                                          : page.liveCode === "FAULT" ? "Processing failed. Check the inspection status."
+                                          : !page.processState.hasFrame ? "Processing frame…"
+                                          : "This stage has no image for the current frame. Select another stage or check the detection below.")
+                        color: theme.textSecondary
+                        font.family: theme.fontFamily
+                        font.pixelSize: theme.bodyFontSize
+                        wrapMode: Text.WordWrap
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                }
+
+                Text {
+                    visible: page.processing && text.length > 0
+                    Layout.fillWidth: true
+                    text: page.processing && page.processState.hasFrame && vista ? vista.calibrationProcessingEvidence : ""
+                    color: theme.textSecondary
+                    font.family: theme.fontFamily
+                    font.pixelSize: theme.labelFontSize
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    wrapMode: Text.WordWrap
                 }
 
                 GridLayout {
@@ -444,7 +629,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: theme.space2
                         Repeater {
-                            model: [page.trText("CALIBRATE RECIPE"), page.trText("ADD RECIPE")]
+                            model: [page.trText("CALIBRATE RECIPE"), page.trText("IMAGE TUNING"), page.trText("ADD RECIPE")]
                             delegate: Button {
                                 required property int index
                                 required property string modelData
@@ -616,6 +801,94 @@ Item {
                                         font.pixelSize: theme.labelFontSize
                                         wrapMode: Text.WordWrap
                                     }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            spacing: theme.space3
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: page.trText("Adjust one setting at a time. Use Process to check the affected stage, then verify the fitted detections before saving.")
+                                color: theme.textSecondary
+                                font.family: theme.fontFamily
+                                font.pixelSize: theme.labelFontSize
+                                wrapMode: Text.WordWrap
+                            }
+                            Flickable {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                contentWidth: width
+                                contentHeight: tuningColumn.implicitHeight
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                ColumnLayout {
+                                    id: tuningColumn
+                                    width: parent.width - theme.space3
+                                    spacing: theme.space4
+
+                                    Text {
+                                        visible: page.processControls.length === 0
+                                        text: page.trText("Select a recipe in Calibrate Recipe to enable tuning.")
+                                        color: theme.textSecondary
+                                        font.family: theme.fontFamily
+                                        font.pixelSize: theme.labelFontSize
+                                        wrapMode: Text.WordWrap
+                                        Layout.fillWidth: true
+                                    }
+                                    Repeater {
+                                        model: page.processControls
+                                        delegate: ColumnLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            spacing: theme.space4
+                                            Text {
+                                                text: page.trText(modelData.title)
+                                                color: theme.accentHover
+                                                font.family: theme.displayFontFamily
+                                                font.pixelSize: theme.labelFontSize
+                                                font.weight: Font.Bold
+                                            }
+                                            Repeater {
+                                                model: modelData.controls
+                                                delegate: ProcessingSlider {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    spec: modelData
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: page.trText(page.processState.message || "")
+                                color: page.processDirty ? theme.warningColor : theme.textSecondary
+                                font.family: theme.fontFamily
+                                font.pixelSize: theme.labelFontSize
+                                wrapMode: Text.WordWrap
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: theme.space2
+                                Components.VistaButton {
+                                    Layout.fillWidth: true
+                                    theme: page.theme
+                                    text: page.trText("Discard changes")
+                                    outlined: true
+                                    enabled: page.processDirty
+                                    onClicked: vista.discardCalibrationProcessing()
+                                }
+                                Components.VistaButton {
+                                    Layout.fillWidth: true
+                                    theme: page.theme
+                                    text: page.trText("Save to recipe")
+                                    enabled: page.processDirty && !vista.running && !vista.cameraConnecting && !vista.manualTestBusy
+                                    onClicked: vista.saveCalibrationProcessing()
                                 }
                             }
                         }

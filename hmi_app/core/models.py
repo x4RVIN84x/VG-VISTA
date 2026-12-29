@@ -79,6 +79,7 @@ class EngineSettings:
 
     # Only compute heavy debug/proc frames when needed
     compute_proc: bool = False
+    render_proc_overview: bool = True
 
 
 @dataclass
@@ -90,16 +91,8 @@ class QCFrameOutput:
     raw_bgr: Optional[np.ndarray] = None
     proc_bgr: Optional[np.ndarray] = None
 
-    # Real Qt PROC dashboard payload.
-    # Shape:
-    # {
-    #   "main": np.ndarray,
-    #   "feeds": {
-    #       "base_gray": {"title": "...", "image": np.ndarray, "help": "..."},
-    #       ...
-    #   },
-    #   "stats": {...}
-    # }
+    # Image feeds from the actual detector invocations. The legacy dashboard
+    # also requests a rendered overview and status.
     proc_payload: Optional[Dict[str, Any]] = None
 
     # Status + metrics

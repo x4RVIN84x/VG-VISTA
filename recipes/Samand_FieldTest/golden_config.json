@@ -1,0 +1,92 @@
+{
+  "notch_segmentation_mode": "frit_envelope",
+  "baseplate_candidate_mode": "rectangular",
+  "notch_blur_ksize": 21,
+  "notch_close_ksize": 19,
+  "notch_open_ksize": 7,
+  "schema_version": 1,
+  "recipe_name": "Samand_FieldTest",
+  "setup_required": true,
+  "setup_state": "GOLDEN_CAPTURED",
+  "production_ready": false,
+  "golden_image_path": "golden.png",
+  "setup_notes": [
+    "This recipe was created empty by VG VISTA.",
+    "Capture and review a golden reference before enabling Auto Mode.",
+    "Set the calibrated physical tolerances after golden capture."
+  ],
+  "creation": {
+    "created_at_utc": "2026-12-10T09:58:47+00:00",
+    "created_by": "itsARVIN"
+  },
+  "prefer_solid_edge": false,
+  "expected_notch_frame": {
+    "coord_model": "bottom_mid_local_frame_abs",
+    "capture_source": "vg_vista_live_capture",
+    "dx": -44.118836496634714,
+    "dy": 159.77349542237468,
+    "frame_dx": -44.118836496634714,
+    "frame_dy": 159.77349542237468,
+    "sidewall_dx": -44.118836496634714,
+    "sidewall_dy": 159.77349542237468,
+    "relative_angle": 8.165722537287492,
+    "notch_angle": -5.8441893341624915,
+    "baseplate_center_abs": [
+      674.738525390625,
+      521.9488525390625
+    ],
+    "live_roi_at_capture": [
+      0,
+      0,
+      1280,
+      720
+    ]
+  },
+  "expected_center": [
+    674.738525390625,
+    521.9488525390625
+  ],
+  "expected_angle": 2.321533203125,
+  "inner_border_lines": {
+    "left": [
+      0.9304559230804443,
+      0.36640384793281555,
+      257.4719543457031,
+      561.5888061523438
+    ],
+    "right": [
+      0.9409319162368774,
+      -0.3385958969593048,
+      1122.29638671875,
+      574.98046875
+    ],
+    "bottom": [
+      0.9948024749755859,
+      -0.10182356834411621,
+      789.2045288085938,
+      670.8408813476562
+    ]
+  },
+  "baseplate_roi": [
+    0,
+    0,
+    1280,
+    720
+  ],
+  "roi": [
+    0,
+    0,
+    1280,
+    720
+  ],
+  "registration_roi": [
+    0,
+    0,
+    1280,
+    720
+  ],
+  "golden_capture": {
+    "captured_at_utc": "2026-12-10T10:58:59+00:00",
+    "source": "shared_camera"
+  }
+}

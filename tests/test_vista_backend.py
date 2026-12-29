@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import json
+import shutil
 import tempfile
+from time import monotonic, sleep
 import unittest
 
 # Match the QML smoke test so this module can run before it in discovery.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QSize
+import numpy as np
 
 from hmi_app.vista_backend import VistaController
 
@@ -75,6 +80,93 @@ class VistaControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.cameraReady)
         self.assertIn("paused automatically", self.controller.calibrationMessage)
         self.assertIn("live calibration preview", self.controller.cameraMessage)
+
+    def test_process_preview_tracks_live_frames_and_compares_a_frozen_frame(self) -> None:
+        controller = self.controller
+        controller.enterCalibrationMode()
+        self.assertEqual(controller.calibrationViewMode, "OVERLAY")
+        controller.openCalibrationRecipe("Samand_FieldTest")
+        frame = controller._calibration_saved_recipe.golden_bgr.copy()
+
+        class CameraFeed:
+            latest = (1, frame)
+
+            def take_latest_frame(self):
+                return self.latest
+
+        feed = CameraFeed()
+        controller._camera_worker = feed
+        controller._camera_ready = True
+
+        def publish_and_receive():
+            controller._publish_standby_preview()
+            deadline = monotonic() + 5
+            while controller._processing_job is not None and monotonic() < deadline:
+                self.app.processEvents()
+                sleep(0.005)
+            self.assertIsNone(controller._processing_job)
+
+        try:
+            controller.setCalibrationViewMode("PROC")
+            controller.setCalibrationProcessingStage("notch_raw_mask")
+            publish_and_receive()
+            first = controller._processing_output
+            self.assertTrue(controller.calibrationProcessing["stageReady"])
+            mask = first.stab_info["current_dark_debug"]["dbg"]["mask_raw"]
+            image = controller.image_provider.requestImage("live", QSize(), QSize())
+            self.assertEqual((image.width(), image.height()), (mask.shape[1], mask.shape[0]))
+            self.assertEqual(bytes(image.constBits())[:mask.shape[1]], mask[0].tobytes())
+
+            feed.latest = (2, np.full_like(frame, 120))
+            publish_and_receive()
+            self.assertIsNot(controller._processing_output, first)
+            self.assertFalse(controller._processing_output.stab_info["current_dark_debug"]["ok"])
+            controller.setCalibrationProcessingStage("notch_component")
+            self.assertFalse(controller.calibrationProcessing["stageReady"])
+
+            feed.latest = (3, frame)
+            controller.setCalibrationProcessingSource("FROZEN")
+            controller.setCalibrationProcessingValue("frit_threshold_bias", 60)
+            publish_and_receive()
+            adjusted = controller._processing_output
+            adjusted_mask = adjusted.proc_payload["feeds"]["notch_raw_mask"]["image"]
+            feed.latest = (4, np.zeros_like(frame))
+            publish_and_receive()
+            self.assertIs(controller._processing_output, adjusted)
+            controller.showSavedCalibrationProcessing(True)
+            publish_and_receive()
+            saved = controller._processing_output
+            np.testing.assert_array_equal(saved.raw_bgr, adjusted.raw_bgr)
+            self.assertFalse(np.array_equal(saved.proc_payload["feeds"]["notch_raw_mask"]["image"], adjusted_mask))
+            self.assertNotIn("frit_threshold_bias", controller._calibration_saved_recipe.cfg)
+
+            controller.setCalibrationViewMode("OVERLAY")
+            controller._publish_standby_preview()
+            self.assertEqual(controller.calibrationProcessing["source"], "LIVE")
+            self.assertNotIn("frit_threshold_bias", controller._calibration_engine.recipe.cfg)
+            self.assertEqual(controller.calibrationProcessing["draft"]["frit_threshold_bias"], 60)
+        finally:
+            controller._camera_worker = None
+
+    def test_processing_save_merges_only_tuning_into_the_selected_recipe(self) -> None:
+        root = Path(self._temporary_directory.name) / "processing_workspace"
+        recipe = root / "recipes" / "Samand_FieldTest"
+        shutil.copytree(REPOSITORY_ROOT / "recipes" / recipe.name, recipe)
+        config_path = recipe / "golden_config.json"
+        original = json.loads(config_path.read_bytes())
+        controller = VistaController(root)
+        try:
+            controller.enterCalibrationMode()
+            controller.setCalibrationProcessingValue("rectangular_canny_high", 150)
+            controller.setCalibrationProcessingValue("canny_high", 180)  # Legacy profile is inactive.
+            self.assertEqual(json.loads(config_path.read_bytes()), original)
+            self.assertEqual(controller.calibrationProcessing["draft"], {"rectangular_canny_high": 150})
+            controller.saveCalibrationProcessing()
+            self.assertEqual(json.loads(config_path.read_bytes()), {**original, "rectangular_canny_high": 150})
+            self.assertEqual(controller._engine.recipe.cfg["rectangular_canny_high"], 150)
+            self.assertEqual(controller.calibrationProcessing["draft"], {})
+        finally:
+            controller.shutdown()
 
     def test_new_recipe_workspace_stays_out_of_auto_mode_until_golden_capture(self) -> None:
         workspace_root = Path(self._temporary_directory.name) / "recipe_workspace"

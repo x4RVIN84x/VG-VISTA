@@ -33,40 +33,6 @@ def safe_crop(img, roi):
     return img[y:y + h, x:x + w].copy(), roi
 
 
-def _to_bgr(img) -> Optional[np.ndarray]:
-    if img is None:
-        return None
-
-    if isinstance(img, dict):
-        return None
-
-    try:
-        arr = np.asarray(img)
-    except Exception:
-        return None
-
-    if arr.size == 0:
-        return None
-
-    if arr.dtype != np.uint8:
-        arr = arr.astype(np.float32)
-        mn = float(np.nanmin(arr))
-        mx = float(np.nanmax(arr))
-
-        if not np.isfinite(mn) or not np.isfinite(mx) or abs(mx - mn) < 1e-6:
-            arr = np.zeros(arr.shape[:2], dtype=np.uint8)
-        else:
-            arr = (255.0 * (arr - mn) / (mx - mn)).clip(0, 255).astype(np.uint8)
-
-    if arr.ndim == 2:
-        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-
-    if arr.ndim == 3 and arr.shape[2] == 3:
-        return arr.copy()
-
-    return None
-
-
 def _angle_diff_deg(a, b):
     d = float(a) - float(b)
 
@@ -147,6 +113,34 @@ def _current_notch_matches_golden(stab_info: Dict[str, Any]) -> bool:
             return False
 
     return True
+
+
+def _measurement_datum_is_current(stab_info, frame_index, cadence):
+    """Keep a failed or expired notch fit out of the inspection result."""
+    if not _current_notch_matches_golden(stab_info):
+        return False
+    try:
+        age = int(frame_index) - int(stab_info["glass_presence_checked_frame"])
+        frame = stab_info["current_notch_frame"]
+        origin = np.asarray(frame["origin"], dtype=np.float64).reshape(2)
+        axes = np.asarray([frame["x_axis"], frame["y_axis"]], dtype=np.float64).reshape(2, 2)
+        if not np.isfinite(origin).all() or not np.isfinite(axes).all():
+            return False
+        if abs(float(np.linalg.det(axes))) < 1e-6:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return 0 <= age < max(1, int(cadence))
+
+
+def _baseplate_evidence_is_fresh(center, debug):
+    if center is None:
+        return False
+    if not isinstance(debug, dict):
+        return True
+    hysteresis = debug.get("baseplate_hysteresis") or {}
+    held = bool(debug.get("held")) or bool(hysteresis.get("held"))
+    return not held and bool(debug.get("fresh_candidate", True))
 
 
 def _safe_float(v, default=None):
@@ -582,25 +576,30 @@ def _build_live_roi_from_notch_frame(cfg, notch_frame, W, H):
 # ----------------------------
 # PROC diagnostic helpers
 # ----------------------------
-def _compose_proc_full(raw_bgr: np.ndarray, roi_xywh: Tuple[int, int, int, int], proc_crop_bgr: Optional[np.ndarray]) -> np.ndarray:
-    H, W = raw_bgr.shape[:2]
-    bg = cv2.cvtColor(cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+def _process_stage_images(crop, stab_info, detector_debug):
+    """Expose the arrays the detectors just used, including unsuccessful attempts."""
 
-    if proc_crop_bgr is None:
-        return bg
+    feeds = {"base_roi": {"image": crop}}
+    dark = stab_info.get("current_dark_debug") or {}
+    legacy = stab_info.get("legacy_lines_debug") or {}
+    base = detector_debug or {}
+    base = base.get("current_debug") or base
+    base = base if "dbg" in base else base.get("crop_debug") or base
+    for debug, keys in (
+        (dark, {"gray0": "notch_gray", "blur": "notch_detail", "mask_raw": "notch_raw_mask",
+                "mask_clean": "notch_clean_mask", "component_mask": "notch_component"}),
+        (legacy, {"edges": "notch_legacy_edges", "band_edges": "notch_legacy_bands"}),
+        (base, {"gray0": "base_gray", "gray2_contrast": "base_contrast", "gray3_blur": "base_blur",
+                "edges0": "base_edges", "edges1_dilate": "base_dilated", "edges2_close": "base_closed"}),
+    ):
+        images = debug.get("dbg") or {}
+        for key, stage in keys.items():
+            if key in images:
+                feeds[stage] = {"image": images[key]}
+    return feeds
 
-    x, y, w, h = clamp_roi(roi_xywh, W, H)
 
-    if w <= 1 or h <= 1:
-        return bg
-
-    proc_resized = cv2.resize(proc_crop_bgr, (w, h), interpolation=cv2.INTER_NEAREST)
-    bg[y:y + h, x:x + w] = proc_resized
-
-    return bg
-
-
-def _build_proc_diagnostic_view(raw, roi_live, roi_poly, center_abs, contour_abs, stab_info, dbg, status_text):
+def _build_proc_diagnostic_view(raw, roi_live, roi_poly, center_abs, contour_abs, stab_info, feeds, status_text):
     if raw is None:
         return None, None
 
@@ -676,43 +675,6 @@ def _build_proc_diagnostic_view(raw, roi_live, roi_poly, center_abs, contour_abs
     cv2.putText(main, "PROC DIAGNOSTIC VIEW", (28, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
     cv2.putText(main, str(status_text), (28, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 1, cv2.LINE_AA)
 
-    feeds = {}
-
-    if isinstance(stab_info, dict):
-        active_dbg = stab_info.get("solid_edge_debug") or stab_info.get("legacy_lines_debug") or {}
-
-        if isinstance(active_dbg, dict):
-            dbg_frames = active_dbg.get("dbg")
-
-            if isinstance(dbg_frames, dict):
-                for key, title, help_text in (
-                    ("gray0", "Raw grayscale", "The camera image converted to brightness only."),
-                    ("gray1_contrast", "Contrast image", "Enhanced contrast used before edge detection."),
-                    ("gray2_blur", "Blurred image", "Slight smoothing to reduce noise."),
-                    ("edges", "Solid-edge mask", "White pixels are the detected notch/glass edge candidates."),
-                ):
-                    if key in dbg_frames:
-                        feeds[key] = {
-                            "title": title,
-                            "image": dbg_frames[key],
-                            "help": help_text,
-                        }
-
-    if isinstance(dbg, dict):
-        dframes = dbg.get("dbg")
-
-        if isinstance(dframes, dict):
-            for key, title in (
-                ("gray2_contrast", "Baseplate contrast"),
-                ("edges2_close", "Baseplate closed edges"),
-            ):
-                if key in dframes:
-                    feeds[f"base_{key}"] = {
-                        "title": title,
-                        "image": dframes[key],
-                        "help": "Baseplate detector intermediate view.",
-                    }
-
     payload = {
         "main": main,
         "feeds": feeds,
@@ -760,9 +722,7 @@ class QCPreviewEngine:
         except Exception:
             pass
 
-        # Detector hysteresis is global because legacy entrypoints still call
-        # it directly.  Do not carry a previous recipe/capture's baseplate
-        # centre into a newly calibrated product.
+        # Clear this thread's legacy detector history on recipe changes.
         try:
             reset_baseplate_detection_hysteresis()
         except Exception:
@@ -800,12 +760,19 @@ class QCPreviewEngine:
             return out
 
         cfg = self.recipe.cfg
-        golden = self.recipe.golden_bgr
+        want_proc = self.settings.compute_proc or self.settings.view_mode.upper() == "PROC"
+        staged_setup = bool(cfg.get("setup_required"))
+        requires_notch_datum = (
+            staged_setup
+            or isinstance(cfg.get("expected_notch_frame"), dict)
+            or bool(cfg.get("require_notch_datum"))
+        )
+        golden = frame_bgr if staged_setup else self.recipe.golden_bgr
         Hg, Wg = golden.shape[:2]
 
         raw = frame_bgr
 
-        if raw.shape[:2] != (Hg, Wg):
+        if not staged_setup and raw.shape[:2] != (Hg, Wg):
             raw = cv2.resize(raw, (Wg, Hg), interpolation=cv2.INTER_LINEAR)
 
         H, W = raw.shape[:2]
@@ -813,28 +780,33 @@ class QCPreviewEngine:
         # IMPORTANT:
         # baseplate_roi is the actual metal-part detector ROI.
         # roi is often the larger glass / registration ROI in older product JSON.
-        roi_cfg_raw = cfg.get("baseplate_roi", cfg.get("roi", (0, 0, 1, 1)))
+        default_roi = (0, 0, W, H) if staged_setup else (0, 0, 1, 1)
+        roi_cfg_raw = cfg.get("baseplate_roi", cfg.get("roi", default_roi))
         roi_cfg = tuple(roi_cfg_raw)
 
-        if self._roi_live is None:
+        if self._roi_live is None or (staged_setup and "baseplate_roi" not in cfg and "roi" not in cfg):
             self._roi_live = roi_cfg
 
         golden_lines = cfg.get("inner_border_lines", None)
-        registration_roi_golden = tuple(cfg.get("registration_roi", cfg.get("roi", roi_cfg)))
+        registration_roi_golden = tuple(cfg.get(
+            "registration_roi", (0, 0, W, H) if staged_setup else cfg.get("roi", roi_cfg)
+        ))
 
         # ----------------------------
         # ROI stabilizer
         # ----------------------------
         if (
-            golden_lines
+            (golden_lines or staged_setup)
             and self.settings.stab_every_n > 0
             and (self._frame_i % int(self.settings.stab_every_n) == 0)
         ):
             moved, info = roi_stablizer.stabilize_rois_using_saved_inner_border_lines(
                 current_img=raw,
-                golden_img=golden,
+                # A new product has no golden geometry yet. Detect its own
+                # current datum without warping against another product.
+                golden_img=raw if staged_setup else golden,
                 registration_roi_golden=registration_roi_golden,
-                golden_inner_lines_abs=golden_lines,
+                golden_inner_lines_abs=golden_lines or {},
                 rois_golden=[roi_cfg],
                 search_padding_px=int(self.settings.search_padding_px),
 
@@ -842,7 +814,9 @@ class QCPreviewEngine:
                 canny_high=int(cfg.get("canny_high", 140)),
 
                 prefer_dark_region=bool(cfg.get("prefer_dark_region", True)),
-                prefer_solid_edge=bool(cfg.get("prefer_solid_edge", True)),
+                prefer_solid_edge=(
+                    not staged_setup and bool(cfg.get("prefer_solid_edge", True))
+                ),
 
                 notch_blur_ksize=int(cfg.get("notch_blur_ksize", 5)),
                 notch_close_ksize=int(cfg.get("notch_close_ksize", 2)),
@@ -850,6 +824,10 @@ class QCPreviewEngine:
                 notch_threshold_bias=float(cfg.get("notch_threshold_bias", 0.0)),
                 notch_bottom_band_frac=float(cfg.get("notch_bottom_band_frac", 0.35)),
                 notch_side_band_frac=float(cfg.get("notch_side_band_frac", 0.35)),
+                notch_segmentation_mode=str(cfg.get("notch_segmentation_mode", "dark_region")),
+                frit_threshold_bias=float(cfg.get("frit_threshold_bias", 0.0)),
+                frit_close_ksize=int(cfg.get("frit_close_ksize", 0)),
+                keep_process_images=want_proc,
 
                 hysteresis_enabled=bool(cfg.get("hysteresis_enabled", True)),
             )
@@ -867,7 +845,7 @@ class QCPreviewEngine:
             roi_mode = "fallback"
             roi_frame_debug = None
 
-            if notch_frame is not None:
+            if notch_frame is not None and not staged_setup:
                 bbox, poly, roi_mode, roi_frame_debug = _build_live_roi_from_notch_frame(
                     cfg,
                     notch_frame,
@@ -881,7 +859,7 @@ class QCPreviewEngine:
                 self._roi_live_poly = poly
 
             # Fallback: stabilizer affine ROI.
-            elif moved is not None and self._stab_info.get("ok"):
+            elif not staged_setup and moved is not None and self._stab_info.get("ok"):
                 self._roi_live = self._apply_recipe_roi_offset(moved[0], cfg, W, H)
                 self._roi_live_poly = self._stab_info.get("roi_poly_current")
                 roi_mode = "fallback_stabilized_bbox"
@@ -933,32 +911,49 @@ class QCPreviewEngine:
             extent_min=float(cfg.get("extent_min", 0.25)),
             contrast_min=float(cfg.get("contrast_min", 6.0)),
         )
+        candidate_mode = str(cfg.get("baseplate_candidate_mode", "legacy"))
+        det_kwargs["candidate_mode"] = candidate_mode
+        if candidate_mode == "rectangular":
+            det_kwargs["rectangular_tuning"] = {
+                "blur_ksize": int(cfg.get("rectangular_blur_ksize", 3)),
+                "canny_low": int(cfg.get("rectangular_canny_low", 35)),
+                "canny_high": int(cfg.get("rectangular_canny_high", 100)),
+                "close_iter": int(cfg.get("rectangular_close_iter", 1)),
+                "side_contrast_min": float(cfg.get("rectangular_side_contrast_min", 8.0)),
+            }
+            physical_width = _safe_float(cfg.get("baseplate_width_mm"), None)
+            physical_height = _safe_float(cfg.get("baseplate_height_mm"), None)
+            if (
+                physical_width is not None and physical_width > 0
+                and physical_height is not None and physical_height > 0
+            ):
+                det_kwargs["expected_aspect"] = max(physical_width, physical_height) / min(physical_width, physical_height)
+                saved_scale = _saved_px_per_mm(cfg)
+                if saved_scale is not None and saved_scale > 0:
+                    det_kwargs["expected_size_px"] = (
+                        physical_width * saved_scale,
+                        physical_height * saved_scale,
+                    )
 
-        want_proc = (
-            bool(getattr(self.settings, "compute_proc", False))
-            or str(getattr(self.settings, "view_mode", "OVERLAY")).upper() == "PROC"
+        # Evidence metadata is needed even when the PROC dashboard is hidden.
+        # detect_baseplate already computes its candidate debug internally.
+        center_rel, angle, contour_rel, dbg = detect_baseplate(
+            crop,
+            full_image_bgr=raw,
+            roi_xywh_abs=roi_live,
+            padding=int(cfg.get("padding", 150)),
+            return_debug=True,
+            keep_process_images=want_proc,
+            **det_kwargs,
         )
-
-        if want_proc:
-            center_rel, angle, contour_rel, dbg = detect_baseplate(
-                crop,
-                full_image_bgr=raw,
-                roi_xywh_abs=roi_live,
-                padding=int(cfg.get("padding", 150)),
-                return_debug=True,
-                **det_kwargs,
-            )
-        else:
-            ret = detect_baseplate(
-                crop,
-                full_image_bgr=raw,
-                roi_xywh_abs=roi_live,
-                padding=int(cfg.get("padding", 150)),
-                return_debug=False,
-                **det_kwargs,
-            )
-            center_rel, angle, contour_rel = ret[:3]
-            dbg = None
+        baseplate_fresh = _baseplate_evidence_is_fresh(center_rel, dbg)
+        baseplate_held = center_rel is not None and not baseplate_fresh
+        if baseplate_held:
+            # A temporal overlay hold must never become inspection evidence or
+            # a new golden reference for the next windshield.
+            center_rel, angle, contour_rel = None, None, None
+        self._stab_info["baseplate_fresh"] = bool(baseplate_fresh)
+        self._stab_info["baseplate_held"] = bool(baseplate_held)
 
         center_abs = None
         contour_abs = None
@@ -986,6 +981,9 @@ class QCPreviewEngine:
             if isinstance(frame_scale_info, dict):
                 self._stab_info["baseplate_px_per_mm_frame"] = float(frame_scale_info.get("px_per_mm"))
                 self._stab_info["baseplate_px_per_mm_frame_debug"] = frame_scale_info
+            else:
+                self._stab_info.pop("baseplate_px_per_mm_frame", None)
+                self._stab_info.pop("baseplate_px_per_mm_frame_debug", None)
 
         # ----------------------------
         # Measurement
@@ -1024,11 +1022,24 @@ class QCPreviewEngine:
             notch_frame = self._stab_info.get("notch_frame") or self._stab_info.get("current_notch_frame")
 
         exp_nf = _expected_notch_frame_values(cfg)
+        datum_valid = _measurement_datum_is_current(
+            self._stab_info, self._frame_i, self.settings.stab_every_n
+        )
+        self._stab_info["measurement_datum_valid"] = bool(datum_valid)
+        self._stab_info["measurement_valid"] = False
 
-        if center_abs is None or angle is None:
-            self._stable_have = max(0, self._stable_have - 1)
+        if requires_notch_datum and not datum_valid:
+            self._stable_have = 0
             state = "SEARCH"
-            text = "SEARCHING"
+            text = "NOTCH DATUM UNAVAILABLE"
+        elif center_abs is None or angle is None:
+            self._stable_have = 0
+            state = "SEARCH"
+            text = "WAITING FOR FRESH BASEPLATE" if baseplate_held else "SEARCHING"
+        elif staged_setup or (requires_notch_datum and exp_nf is None):
+            self._stable_have = 0
+            state = "SETUP"
+            text = "GOLDEN REFERENCE REQUIRED"
 
         else:
             if isinstance(notch_frame, dict) and exp_nf is not None:
@@ -1078,6 +1089,7 @@ class QCPreviewEngine:
                 state = "SETUP"
                 text = "TOLERANCES REQUIRED"
             else:
+                self._stab_info["measurement_valid"] = True
                 ok_all = (dx_px <= tol_x) and (dy_px <= tol_y) and (dtheta <= tol_a)
 
                 if ok_all:
@@ -1137,6 +1149,7 @@ class QCPreviewEngine:
                 else:
                     state = "TRACK"
                     text = "VERIFYING POSITION"
+        self._stab_info["measurement_reason"] = text
 
         # ----------------------------
         # Store operator guidance in stab_info
@@ -1186,6 +1199,12 @@ class QCPreviewEngine:
                 }
             else:
                 self._stab_info.pop("current_notch_measure_mm", None)
+        else:
+            for key in (
+                "current_offset_px", "current_offset_display",
+                "current_notch_measure", "current_notch_measure_mm",
+            ):
+                self._stab_info.pop(key, None)
 
         if expected_abs is not None:
             self._stab_info["expected_baseplate_center_abs"] = [
@@ -1263,30 +1282,19 @@ class QCPreviewEngine:
         proc_payload = None
 
         if want_proc:
-            proc_full, proc_payload = _build_proc_diagnostic_view(
-                raw=raw,
-                roi_live=roi_live,
-                roi_poly=self._roi_live_poly,
-                center_abs=center_abs,
-                contour_abs=contour_abs,
-                stab_info=self._stab_info,
-                dbg=dbg,
-                status_text=text,
-            )
-
-            if proc_full is None and isinstance(dbg, dict):
-                dbg_frames = (dbg.get("dbg") or {}) if isinstance(dbg.get("dbg"), dict) else {}
-
-                proc_candidate = (
-                    dbg_frames.get("edges2_close")
-                    or dbg_frames.get("edges1_dilate")
-                    or dbg_frames.get("edges0")
-                    or dbg_frames.get("gray2_contrast")
-                    or dbg_frames.get("gray3_blur")
+            feeds = _process_stage_images(crop, self._stab_info, dbg)
+            proc_payload = {"feeds": feeds}
+            if self.settings.render_proc_overview:
+                proc_full, proc_payload = _build_proc_diagnostic_view(
+                    raw=raw,
+                    roi_live=roi_live,
+                    roi_poly=self._roi_live_poly,
+                    center_abs=center_abs,
+                    contour_abs=contour_abs,
+                    stab_info=self._stab_info,
+                    feeds=feeds,
+                    status_text=text,
                 )
-
-                proc_crop_bgr = _to_bgr(proc_candidate)
-                proc_full = _compose_proc_full(raw, roi_live, proc_crop_bgr)
 
         # ----------------------------
         # Overlay
@@ -1316,7 +1324,11 @@ class QCPreviewEngine:
             stab_info=self._stab_info,
             center_rel=center_rel,
             angle=angle,
-            detector_dbg=dbg if want_proc else None,
+            detector_dbg=dbg if want_proc else {
+                "fresh_candidate": bool(baseplate_fresh),
+                "held": bool(baseplate_held),
+                "reason": dbg.get("reason") if isinstance(dbg, dict) else None,
+            },
         )
 
         self._last_out = out

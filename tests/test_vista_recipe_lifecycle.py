@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,7 +18,15 @@ class _Output:
     angle = 0.0
     roi_live = (100, 200, 300, 200)
     stab_info = {
-        "notch_frame": {"origin": (100.0, 200.0), "x_axis": (1.0, 0.0), "y_axis": (0.0, 1.0)},
+        "notch_frame": {
+            "origin": (100.0, 200.0), "x_axis": (1.0, 0.0), "y_axis": (0.0, 1.0),
+            "left_line": (0.0, 1.0, 50.0, 100.0),
+            "right_line": (0.0, 1.0, 150.0, 100.0),
+            "bottom_line": (1.0, 0.0, 100.0, 200.0),
+        },
+        "baseplate_fresh": True,
+        "baseplate_held": False,
+        "measurement_datum_valid": True,
         "baseplate_scale_frame": {"px_per_mm": 4.0},
     }
 
@@ -48,6 +57,7 @@ class RecipeLifecycleServiceTests(unittest.TestCase):
         self.assertTrue((config_path.parent / "golden.png").is_file())
         self.assertNotIn("tolerance_mm", config)
         self.assertEqual(4.0, config["px_per_mm"])
+        self.assertEqual([0.0, 1.0, 50.0, 100.0], config["inner_border_lines"]["left"])
 
         config["tolerance_mm"] = {"x": 0.2, "y": 0.3, "angle": 1.0}
         config["tolerance_px"] = {"x": 0.8, "y": 1.2, "angle": 1.0}
@@ -84,6 +94,37 @@ class RecipeLifecycleServiceTests(unittest.TestCase):
         self.assertTrue(removed.succeeded)
         self.assertFalse((self.recipes_root / "New Product").exists())
         self.assertEqual([], self.manager.list_recipes())
+
+    def test_retained_plate_or_invalid_datum_cannot_become_a_golden(self) -> None:
+        frame = np.zeros((80, 120, 3), dtype=np.uint8)
+        config_path = self.recipes_root / "New Product" / "golden_config.json"
+        before = config_path.read_bytes()
+        for evidence in (
+            {"baseplate_fresh": False, "baseplate_held": True},
+            {"measurement_datum_valid": False},
+        ):
+            with self.subTest(evidence=evidence):
+                output = _Output()
+                output.stab_info = {**deepcopy(_Output.stab_info), **evidence}
+
+                result = self.lifecycle.capture_golden("New Product", frame, output, {})
+
+                self.assertFalse(result.succeeded)
+                self.assertEqual(before, config_path.read_bytes())
+                self.assertFalse((config_path.parent / "golden.png").exists())
+
+    def test_failed_debug_geometry_does_not_supply_a_capture_datum(self) -> None:
+        output = _Output()
+        output.stab_info = deepcopy(_Output.stab_info)
+        notch = output.stab_info.pop("notch_frame")
+        output.stab_info["current_dark_debug"] = {"ok": False, "notch_frame": notch}
+
+        result = self.lifecycle.capture_golden(
+            "New Product", np.zeros((80, 120, 3), dtype=np.uint8), output, {}
+        )
+
+        self.assertFalse(result.succeeded)
+        self.assertIn("fitted notch", result.message)
 
 
 if __name__ == "__main__":
